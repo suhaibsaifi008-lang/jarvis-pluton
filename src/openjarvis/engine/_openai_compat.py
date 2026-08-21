@@ -56,6 +56,20 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # Setting it on the client covers generate/stream/stream_full/
         # list_models/health alike; ``None`` keeps requests header-free.
         self._api_key = api_key or os.environ.get(f"{env_prefix}_API_KEY") or None
+        if not self._api_key and "31415" in self._host:
+            try:
+                import sqlite3
+
+                db_path = os.path.expandvars(r"%APPDATA%\freellmapi\freeapi.db")
+                if os.path.exists(db_path):
+                    conn = sqlite3.connect(db_path)
+                    cur = conn.cursor()
+                    cur.execute("SELECT value FROM settings WHERE key='unified_api_key'")
+                    row = cur.fetchone()
+                    if row and row[0]:
+                        self._api_key = row[0]
+            except Exception:
+                pass
         headers = (
             {"Authorization": f"Bearer {self._api_key}"} if self._api_key else None
         )
@@ -143,6 +157,7 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         estimated_prompt = estimate_prompt_tokens(messages)
         prompt_tokens = max(reported_prompt, estimated_prompt)
         completion_tokens = usage.get("completion_tokens", 0)
+        routed_via = resp.headers.get("x-routed-via") or data.get("_routed_via")
         result: Dict[str, Any] = {
             "content": choice["message"].get("content") or "",
             "usage": {
@@ -154,6 +169,8 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
             "model": data.get("model", model),
             "finish_reason": choice.get("finish_reason", "stop"),
         }
+        if routed_via:
+            result["routed_via"] = routed_via
         # Extract tool calls if present
         raw_tool_calls = choice["message"].get("tool_calls", [])
         if raw_tool_calls:
