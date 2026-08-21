@@ -890,26 +890,309 @@ class TestBrowserSession:
 
 
 # ---------------------------------------------------------------------------
+# TestBrowserOpenTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserOpenTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserOpenTool
+
+        tool = BrowserOpenTool()
+        assert tool.spec.name == "browser_open"
+        assert tool.spec.category == "browser"
+        assert "network:fetch" in tool.spec.required_capabilities
+
+    def test_execute_headless(self):
+        from openjarvis.tools.browser import BrowserOpenTool
+
+        session = MagicMock()
+        session.open.return_value = _make_mock_page()
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserOpenTool()
+            res = tool.execute(headless=True)
+            assert res.success is True
+            session.open.assert_called_once_with(headless=True)
+
+    def test_execute_with_url(self):
+        from openjarvis.tools.browser import BrowserOpenTool
+
+        page = _make_mock_page()
+        session = MagicMock()
+        session.open.return_value = page
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserOpenTool()
+            res = tool.execute(url="https://example.com")
+            assert res.success is True
+            page.goto.assert_called_once_with("https://example.com", wait_until="load")
+
+    def test_execute_ssrf_blocked(self):
+        from openjarvis.tools.browser import BrowserOpenTool
+
+        mock_ssrf = MagicMock()
+        mock_ssrf.check_ssrf.return_value = "Blocked host: 169.254.169.254"
+        with patch.dict("sys.modules", {"openjarvis.security.ssrf": mock_ssrf}):
+            tool = BrowserOpenTool()
+            res = tool.execute(url="http://169.254.169.254/latest")
+            assert res.success is False
+            assert "SSRF blocked" in res.content
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserPageTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserPageTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserPageTool
+
+        tool = BrowserPageTool()
+        assert tool.spec.name == "browser_page"
+        assert tool.spec.category == "browser"
+
+    def test_execute(self):
+        from openjarvis.tools.browser import BrowserPageTool
+
+        page = _make_mock_page()
+        page.url = "https://example.com"
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserPageTool()
+            res = tool.execute()
+            assert res.success is True
+            assert "https://example.com" in res.content
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserPressTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserPressTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserPressTool
+
+        tool = BrowserPressTool()
+        assert tool.spec.name == "browser_press"
+        assert "key" in tool.spec.parameters["required"]
+
+    def test_execute_no_key(self):
+        from openjarvis.tools.browser import BrowserPressTool
+
+        tool = BrowserPressTool()
+        res = tool.execute(key="")
+        assert res.success is False
+
+    def test_execute_press_key(self):
+        from openjarvis.tools.browser import BrowserPressTool
+
+        page = _make_mock_page()
+        page.keyboard = MagicMock()
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserPressTool()
+            res = tool.execute(key="Enter")
+            assert res.success is True
+            page.keyboard.press.assert_called_once_with("Enter")
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserScrollTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserScrollTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserScrollTool
+
+        tool = BrowserScrollTool()
+        assert tool.spec.name == "browser_scroll"
+
+    def test_execute_scroll_down(self):
+        from openjarvis.tools.browser import BrowserScrollTool
+
+        page = _make_mock_page()
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserScrollTool()
+            res = tool.execute(direction="down", amount=300)
+            assert res.success is True
+            page.evaluate.assert_called_once_with("window.scrollBy(0, 300)")
+
+    def test_execute_scroll_top(self):
+        from openjarvis.tools.browser import BrowserScrollTool
+
+        page = _make_mock_page()
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserScrollTool()
+            res = tool.execute(direction="top")
+            assert res.success is True
+            page.evaluate.assert_called_once_with("window.scrollTo(0, 0)")
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserTabsTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserTabsTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserTabsTool
+
+        tool = BrowserTabsTool()
+        assert tool.spec.name == "browser_tabs"
+
+    def test_execute_list(self):
+        from openjarvis.tools.browser import BrowserTabsTool
+
+        session = MagicMock()
+        session.list_tabs.return_value = [{"index": 0, "title": "Home", "url": "https://example.com", "is_active": True}]
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserTabsTool()
+            res = tool.execute(action="list")
+            assert res.success is True
+            assert "Total tabs: 1" in res.content
+
+    def test_execute_switch(self):
+        from openjarvis.tools.browser import BrowserTabsTool
+
+        session = MagicMock()
+        mock_p = _make_mock_page()
+        mock_p.url = "https://example.com/tab2"
+        session.switch_tab.return_value = mock_p
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserTabsTool()
+            res = tool.execute(action="switch", index=1)
+            assert res.success is True
+            session.switch_tab.assert_called_once_with(1)
+
+    def test_execute_close_tab(self):
+        from openjarvis.tools.browser import BrowserTabsTool
+
+        session = MagicMock()
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserTabsTool()
+            res = tool.execute(action="close", index=0)
+            assert res.success is True
+            session.close_tab.assert_called_once_with(0)
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserBackTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserBackTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserBackTool
+
+        tool = BrowserBackTool()
+        assert tool.spec.name == "browser_back"
+
+    def test_execute_back(self):
+        from openjarvis.tools.browser import BrowserBackTool
+
+        page = _make_mock_page()
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserBackTool()
+            res = tool.execute()
+            assert res.success is True
+            page.go_back.assert_called_once_with(wait_until="load")
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserWaitTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserWaitTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserWaitTool
+
+        tool = BrowserWaitTool()
+        assert tool.spec.name == "browser_wait"
+        assert "selector" in tool.spec.parameters["required"]
+
+    def test_execute_no_selector(self):
+        from openjarvis.tools.browser import BrowserWaitTool
+
+        tool = BrowserWaitTool()
+        res = tool.execute(selector="")
+        assert res.success is False
+
+    def test_execute_wait(self):
+        from openjarvis.tools.browser import BrowserWaitTool
+
+        page = _make_mock_page()
+        session = _make_mock_session(page)
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserWaitTool()
+            res = tool.execute(selector="#content", state="visible")
+            assert res.success is True
+            page.wait_for_selector.assert_called_once_with("#content", state="visible", timeout=5000)
+
+
+# ---------------------------------------------------------------------------
+# TestBrowserCloseTool
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserCloseTool:
+    def test_spec(self):
+        from openjarvis.tools.browser import BrowserCloseTool
+
+        tool = BrowserCloseTool()
+        assert tool.spec.name == "browser_close"
+
+    def test_execute_close(self):
+        from openjarvis.tools.browser import BrowserCloseTool
+
+        session = MagicMock()
+        with patch("openjarvis.tools.browser._session", session):
+            tool = BrowserCloseTool()
+            res = tool.execute()
+            assert res.success is True
+            session.close.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
 # TestRegistryIntegration
 # ---------------------------------------------------------------------------
 
 
 class TestRegistryIntegration:
     def test_all_tools_registered(self):
-        # Registration happens at import time via @ToolRegistry.register.
-        # Other test modules may clear the registry, so re-register if needed.
         from openjarvis.tools.browser import (
+            BrowserBackTool,
             BrowserClickTool,
+            BrowserCloseTool,
             BrowserExtractTool,
             BrowserNavigateTool,
+            BrowserOpenTool,
+            BrowserPageTool,
+            BrowserPressTool,
             BrowserScreenshotTool,
+            BrowserScrollTool,
+            BrowserTabsTool,
             BrowserTypeTool,
+            BrowserWaitTool,
         )
 
         tools = {
+            "browser_open": BrowserOpenTool,
             "browser_navigate": BrowserNavigateTool,
+            "browser_page": BrowserPageTool,
             "browser_click": BrowserClickTool,
             "browser_type": BrowserTypeTool,
+            "browser_press": BrowserPressTool,
+            "browser_scroll": BrowserScrollTool,
+            "browser_tabs": BrowserTabsTool,
+            "browser_back": BrowserBackTool,
+            "browser_wait": BrowserWaitTool,
+            "browser_close": BrowserCloseTool,
             "browser_screenshot": BrowserScreenshotTool,
             "browser_extract": BrowserExtractTool,
         }
@@ -917,17 +1200,33 @@ class TestRegistryIntegration:
             if not ToolRegistry.contains(key):
                 ToolRegistry.register_value(key, cls)
 
+        assert ToolRegistry.contains("browser_open")
         assert ToolRegistry.contains("browser_navigate")
+        assert ToolRegistry.contains("browser_page")
         assert ToolRegistry.contains("browser_click")
         assert ToolRegistry.contains("browser_type")
+        assert ToolRegistry.contains("browser_press")
+        assert ToolRegistry.contains("browser_scroll")
+        assert ToolRegistry.contains("browser_tabs")
+        assert ToolRegistry.contains("browser_back")
+        assert ToolRegistry.contains("browser_wait")
+        assert ToolRegistry.contains("browser_close")
         assert ToolRegistry.contains("browser_screenshot")
         assert ToolRegistry.contains("browser_extract")
 
     def test_module_exports(self):
         from openjarvis.tools.browser import __all__
 
+        assert "BrowserOpenTool" in __all__
         assert "BrowserNavigateTool" in __all__
+        assert "BrowserPageTool" in __all__
         assert "BrowserClickTool" in __all__
         assert "BrowserTypeTool" in __all__
+        assert "BrowserPressTool" in __all__
+        assert "BrowserScrollTool" in __all__
+        assert "BrowserTabsTool" in __all__
+        assert "BrowserBackTool" in __all__
+        assert "BrowserWaitTool" in __all__
+        assert "BrowserCloseTool" in __all__
         assert "BrowserScreenshotTool" in __all__
         assert "BrowserExtractTool" in __all__

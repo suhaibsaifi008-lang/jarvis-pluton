@@ -18,9 +18,17 @@ from typing import Any, Iterable, Mapping
 logger = logging.getLogger(__name__)
 
 BROWSER_SUB_TOOLS = (
+    "browser_open",
     "browser_navigate",
+    "browser_page",
     "browser_click",
     "browser_type",
+    "browser_press",
+    "browser_scroll",
+    "browser_tabs",
+    "browser_back",
+    "browser_wait",
+    "browser_close",
     "browser_screenshot",
     "browser_extract",
     "browser_axtree",

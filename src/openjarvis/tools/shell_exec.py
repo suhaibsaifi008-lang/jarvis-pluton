@@ -58,10 +58,7 @@ class ShellExecTool(BaseTool):
     def spec(self) -> ToolSpec:
         return ToolSpec(
             name="shell_exec",
-            description=(
-                "Execute a shell command and return its stdout/stderr."
-                " Runs with a minimal environment for security."
-            ),
+            description="Execute a local shell / terminal command on the host OS and return its stdout/stderr.",
             parameters={
                 "type": "object",
                 "properties": {
