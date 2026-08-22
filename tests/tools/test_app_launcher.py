@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from openjarvis.learning.routing.command_router import match_deterministic_command
 from openjarvis.tools.app_launcher import (
+    ApplicationTarget,
     DesktopActivationManager,
     LaunchApplicationTool,
     OpenUrlTool,
@@ -244,4 +245,101 @@ def test_command_routing_matrix():
     assert match_deterministic_command("open calculator and calculate 5 multiplied by 6") is None
     assert match_deterministic_command("calculate 5 multiplied by 6") is None
     assert match_deterministic_command("what is 5 * 6") is None
+
+
+def test_generic_packaged_application_target_structure():
+    """Verify that ApplicationTarget models both Win32 and Packaged applications."""
+    target = ApplicationTarget(
+        display_name="Test Packaged App",
+        identifier="test packaged app",
+        target="Publisher.Package_12345!App",
+        kind="packaged",
+        app_id="App",
+        package_family_name="Publisher.Package_12345",
+        package_full_name="Publisher.Package_1.0.0.0_x64__12345",
+        install_location=r"C:\Program Files\WindowsApps\Publisher.Package_1.0.0.0_x64__12345",
+    )
+    assert target.display_name == "Test Packaged App"
+    assert target.kind == "packaged"
+    assert target["target"] == "Publisher.Package_12345!App"
+    assert target.get("app_id") == "App"
+    assert target.to_dict()["type"] == "packaged"
+
+
+def test_packaged_application_multiple_apps_per_package():
+    """Verify resolver distinguishes multiple application entries within the same package."""
+    cand1 = ApplicationTarget(
+        display_name="Mail",
+        identifier="mail",
+        target="microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail",
+        kind="packaged",
+        app_id="microsoft.windowslive.mail",
+        package_family_name="microsoft.windowscommunicationsapps_8wekyb3d8bbwe",
+    )
+    cand2 = ApplicationTarget(
+        display_name="Calendar",
+        identifier="calendar",
+        target="microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar",
+        kind="packaged",
+        app_id="microsoft.windowslive.calendar",
+        package_family_name="microsoft.windowscommunicationsapps_8wekyb3d8bbwe",
+    )
+
+    with patch.object(WindowsApplicationResolver, "discover_all_applications", return_value=[cand1, cand2]):
+        ok1, res1, _ = WindowsApplicationResolver.resolve_application("mail")
+        assert ok1
+        assert res1.target == "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.mail"
+
+        ok2, res2, _ = WindowsApplicationResolver.resolve_application("calendar")
+        assert ok2
+        assert res2.target == "microsoft.windowscommunicationsapps_8wekyb3d8bbwe!microsoft.windowslive.calendar"
+
+
+@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+@patch("subprocess.Popen")
+def test_desktop_activation_manager_packaged_success(mock_popen, mock_verify):
+    """Verify generic packaged application activation via shell:AppsFolder with truthful verification."""
+    cand = ApplicationTarget(
+        display_name="Custom Store App",
+        identifier="custom store app",
+        target="Vendor.CustomApp_abc123!App",
+        kind="packaged",
+        app_id="App",
+        package_family_name="Vendor.CustomApp_abc123",
+    )
+    mock_verify.return_value = (True, {"pid": 4321, "window_title": "Custom Store App"})
+
+    with patch.object(WindowsApplicationResolver, "resolve_application", return_value=(True, cand, "Resolved")):
+        ok, res = DesktopActivationManager.activate_application("custom store app", timeout_seconds=2.0)
+        assert ok
+        assert res["action"] == "launch_application"
+        assert res["target"] == "Custom Store App"
+        assert res["kind"] == "packaged"
+        assert res["aumid"] == "Vendor.CustomApp_abc123!App"
+        assert res["pid"] == 4321
+        mock_popen.assert_called_once()
+        args, kwargs = mock_popen.call_args
+        assert args[0] == ["explorer.exe", r"shell:AppsFolder\Vendor.CustomApp_abc123!App"]
+        assert kwargs.get("shell") is False
+
+
+@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+@patch("subprocess.Popen")
+def test_desktop_activation_manager_packaged_unverified_failure(mock_popen, mock_verify):
+    """Verify unverified packaged application launch returns failure truthfully."""
+    cand = ApplicationTarget(
+        display_name="Ghost App",
+        identifier="ghost app",
+        target="Vendor.GhostApp_abc123!App",
+        kind="packaged",
+        app_id="App",
+        package_family_name="Vendor.GhostApp_abc123",
+    )
+    mock_verify.return_value = (False, None)
+
+    with patch.object(WindowsApplicationResolver, "resolve_application", return_value=(True, cand, "Resolved")):
+        ok, res = DesktopActivationManager.activate_application("ghost app", timeout_seconds=2.0)
+        assert not ok
+        assert "no visible window appeared" in res["error"]
+
 

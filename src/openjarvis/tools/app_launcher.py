@@ -14,7 +14,9 @@ import subprocess
 import sys
 import time
 import urllib.parse
+import xml.etree.ElementTree as ET
 from ctypes import wintypes
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -282,8 +284,54 @@ def find_edge_executable() -> Optional[str]:
     return None
 
 
+@dataclass(slots=True)
+class ApplicationTarget:
+    """Structured representation of an installed application target."""
+
+    display_name: str
+    identifier: str
+    target: str
+    kind: str = "win32"  # "win32" or "packaged"
+    app_id: Optional[str] = None
+    package_family_name: Optional[str] = None
+    package_full_name: Optional[str] = None
+    install_location: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "type":
+            return "packaged" if self.kind == "packaged" else self.metadata.get("type", "executable")
+        if hasattr(self, key):
+            return getattr(self, key)
+        return self.metadata.get(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            val = self[key]
+            return default if val is None else val
+        except (KeyError, AttributeError):
+            return default
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "display_name": self.display_name,
+            "identifier": self.identifier,
+            "target": self.target,
+            "kind": self.kind,
+            "type": "packaged" if self.kind == "packaged" else "executable",
+            "app_id": self.app_id,
+            "package_family_name": self.package_family_name,
+            "package_full_name": self.package_full_name,
+            "install_location": self.install_location,
+        }
+
+
 class WindowsApplicationResolver:
-    """Discovers, normalizes, and resolves arbitrary installed Windows applications dynamically."""
+    """Discovers, normalizes, and resolves arbitrary Win32 and Packaged Windows applications dynamically."""
+
+    _cached_apps: Optional[List[ApplicationTarget]] = None
+    _cache_time: float = 0.0
+    _CACHE_TTL: float = 60.0
 
     @classmethod
     def normalize_query(cls, query: str) -> str:
@@ -295,11 +343,8 @@ class WindowsApplicationResolver:
         return q.strip()
 
     @classmethod
-    def discover_all_applications(cls) -> List[Dict[str, Any]]:
-        """Collect all installed applications from Start Menu, App Paths, WindowsApps, and System."""
-        candidates: List[Dict[str, Any]] = []
-
-        # 1. Start Menu Shortcuts (.lnk)
+    def _discover_start_menu_shortcuts(cls) -> List[ApplicationTarget]:
+        targets: List[ApplicationTarget] = []
         start_paths = [
             os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
             os.path.expandvars(r"%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs"),
@@ -312,52 +357,209 @@ class WindowsApplicationResolver:
                     if f.lower().endswith(".lnk"):
                         name = f[:-4].strip()
                         full = os.path.join(root, f)
-                        candidates.append({
-                            "display_name": name,
-                            "type": "shortcut",
-                            "target": full,
-                            "identifier": name.lower(),
-                        })
+                        targets.append(
+                            ApplicationTarget(
+                                display_name=name,
+                                identifier=name.lower(),
+                                target=full,
+                                kind="win32",
+                                metadata={"type": "shortcut"},
+                            )
+                        )
+        return targets
 
-        # 2. Registry App Paths (HKLM & HKCU)
-        if sys.platform == "win32":
-            for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-                try:
-                    with winreg.OpenKey(root_key, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths") as key:
-                        num_subkeys, _, _ = winreg.QueryInfoKey(key)
-                        for i in range(num_subkeys):
-                            try:
-                                subkey_name = winreg.EnumKey(key, i)
-                                with winreg.OpenKey(key, subkey_name) as subkey:
-                                    val, _ = winreg.QueryValueEx(subkey, "")
-                                    if val and os.path.isfile(val):
-                                        stem = subkey_name.lower().replace(".exe", "")
-                                        candidates.append({
-                                            "display_name": stem.capitalize(),
-                                            "type": "executable",
-                                            "target": val,
-                                            "identifier": stem,
-                                        })
-                            except Exception:
-                                continue
-                except Exception:
-                    continue
+    @classmethod
+    def _discover_registry_app_paths(cls) -> List[ApplicationTarget]:
+        targets: List[ApplicationTarget] = []
+        if sys.platform != "win32":
+            return targets
+        for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+            try:
+                with winreg.OpenKey(root_key, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths") as key:
+                    num_subkeys, _, _ = winreg.QueryInfoKey(key)
+                    for i in range(num_subkeys):
+                        try:
+                            subkey_name = winreg.EnumKey(key, i)
+                            with winreg.OpenKey(key, subkey_name) as subkey:
+                                val, _ = winreg.QueryValueEx(subkey, "")
+                                if val and os.path.isfile(val):
+                                    stem = subkey_name.lower().replace(".exe", "")
+                                    targets.append(
+                                        ApplicationTarget(
+                                            display_name=stem.capitalize(),
+                                            identifier=stem,
+                                            target=val,
+                                            kind="win32",
+                                            metadata={"type": "executable"},
+                                        )
+                                    )
+                        except Exception:
+                            continue
+            except Exception:
+                continue
+        return targets
 
-        # 3. WindowsApps Execution Aliases
+    @classmethod
+    def _discover_windows_apps_aliases(cls) -> List[ApplicationTarget]:
+        targets: List[ApplicationTarget] = []
         win_apps = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps")
         if os.path.isdir(win_apps):
             for f in os.listdir(win_apps):
                 if f.lower().endswith(".exe"):
                     stem = f[:-4].lower()
                     full = os.path.join(win_apps, f)
-                    candidates.append({
-                        "display_name": stem.capitalize(),
-                        "type": "appx_alias",
-                        "target": full,
-                        "identifier": stem,
-                    })
+                    targets.append(
+                        ApplicationTarget(
+                            display_name=stem.capitalize(),
+                            identifier=stem,
+                            target=full,
+                            kind="win32",
+                            metadata={"type": "appx_alias"},
+                        )
+                    )
+        return targets
 
-        # 4. Standard Built-in Utilities
+    @classmethod
+    def _discover_start_apps_packaged(cls) -> List[ApplicationTarget]:
+        targets: List[ApplicationTarget] = []
+        if sys.platform != "win32":
+            return targets
+        try:
+            cmd = [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=8.0)
+            if res.returncode == 0 and res.stdout.strip():
+                raw_data = json.loads(res.stdout)
+                if isinstance(raw_data, dict):
+                    raw_data = [raw_data]
+                for item in raw_data:
+                    name = (item.get("Name") or "").strip()
+                    appid = (item.get("AppID") or "").strip()
+                    if not name or not appid:
+                        continue
+
+                    if "!" in appid and not appid.endswith(".lnk") and not appid.endswith(".exe"):
+                        pfn, app_id = appid.split("!", 1)
+                        targets.append(
+                            ApplicationTarget(
+                                display_name=name,
+                                identifier=name.lower(),
+                                target=appid,
+                                kind="packaged",
+                                app_id=app_id,
+                                package_family_name=pfn,
+                                metadata={"type": "packaged"},
+                            )
+                        )
+                    elif os.path.isfile(appid) or appid.endswith(".lnk"):
+                        targets.append(
+                            ApplicationTarget(
+                                display_name=name,
+                                identifier=name.lower(),
+                                target=appid,
+                                kind="win32",
+                                metadata={"type": "shortcut"},
+                            )
+                        )
+        except Exception:
+            pass
+        return targets
+
+    @classmethod
+    def _discover_registry_appx_manifests(cls) -> List[ApplicationTarget]:
+        targets: List[ApplicationTarget] = []
+        if sys.platform != "win32":
+            return targets
+        sub = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+        try:
+            base = winreg.OpenKey(winreg.HKEY_CURRENT_USER, sub)
+            num_pkgs = winreg.QueryInfoKey(base)[0]
+            for i in range(num_pkgs):
+                pkg_full = winreg.EnumKey(base, i)
+                try:
+                    pkg_key = winreg.OpenKey(base, pkg_full)
+                    dname = None
+                    try:
+                        dname = winreg.QueryValueEx(pkg_key, "DisplayName")[0]
+                    except Exception:
+                        pass
+                    root_folder = None
+                    try:
+                        root_folder = winreg.QueryValueEx(pkg_key, "PackageRootFolder")[0]
+                    except Exception:
+                        pass
+                    winreg.CloseKey(pkg_key)
+
+                    manifest = os.path.join(root_folder, "AppxManifest.xml") if root_folder else None
+                    if manifest and os.path.isfile(manifest):
+                        try:
+                            tree = ET.parse(manifest)
+                            root = tree.getroot()
+                            for app_elem in root.iter():
+                                if app_elem.tag.endswith("Application"):
+                                    app_id = app_elem.attrib.get("Id", "App")
+                                    app_dname = dname
+                                    for ve in app_elem.iter():
+                                        if ve.tag.endswith("VisualElements"):
+                                            ve_dname = ve.attrib.get("DisplayName", "")
+                                            if ve_dname and not ve_dname.startswith("ms-resource:"):
+                                                app_dname = ve_dname
+
+                                    if app_dname and not app_dname.startswith("ms-resource:"):
+                                        parts = pkg_full.split("_")
+                                        if len(parts) >= 5:
+                                            pfn_calc = f"{parts[0]}_{parts[-1]}"
+                                            aumid = f"{pfn_calc}!{app_id}"
+                                            targets.append(
+                                                ApplicationTarget(
+                                                    display_name=app_dname,
+                                                    identifier=app_dname.lower(),
+                                                    target=aumid,
+                                                    kind="packaged",
+                                                    app_id=app_id,
+                                                    package_family_name=pfn_calc,
+                                                    package_full_name=pkg_full,
+                                                    install_location=root_folder,
+                                                    metadata={"type": "packaged"},
+                                                )
+                                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            winreg.CloseKey(base)
+        except Exception:
+            pass
+        return targets
+
+    @classmethod
+    def discover_all_applications(cls, force_refresh: bool = False) -> List[ApplicationTarget]:
+        """Collect all installed applications from Start Menu, Packaged Apps, App Paths, and System."""
+        now = time.time()
+        if not force_refresh and cls._cached_apps is not None and (now - cls._cache_time) < cls._CACHE_TTL:
+            return cls._cached_apps
+
+        all_targets: List[ApplicationTarget] = []
+
+        # 1. Start Menu shortcuts
+        all_targets.extend(cls._discover_start_menu_shortcuts())
+
+        # 2. Packaged AppX / MSIX applications (StartApps + Manifests)
+        all_targets.extend(cls._discover_start_apps_packaged())
+        all_targets.extend(cls._discover_registry_appx_manifests())
+
+        # 3. Registry App Paths
+        all_targets.extend(cls._discover_registry_app_paths())
+
+        # 4. WindowsApps aliases
+        all_targets.extend(cls._discover_windows_apps_aliases())
+
+        # 5. Standard Built-in Utilities
         builtins = [
             ("Calculator", "calc.exe", "calc"),
             ("Paint", "mspaint.exe", "mspaint"),
@@ -368,28 +570,42 @@ class WindowsApplicationResolver:
             ("PowerShell", "powershell.exe", "powershell"),
         ]
         for dname, exe, ident in builtins:
-            candidates.append({
-                "display_name": dname,
-                "type": "builtin",
-                "target": exe,
-                "identifier": ident,
-            })
+            all_targets.append(
+                ApplicationTarget(
+                    display_name=dname,
+                    identifier=ident,
+                    target=exe,
+                    kind="win32",
+                    metadata={"type": "builtin"},
+                )
+            )
 
-        return candidates
+        # Deduplicate targets by (identifier, target) preserving first occurrence
+        seen = set()
+        deduped: List[ApplicationTarget] = []
+        for t in all_targets:
+            key = (t.identifier.lower(), t.target.lower())
+            if key not in seen:
+                seen.add(key)
+                deduped.append(t)
+
+        cls._cached_apps = deduped
+        cls._cache_time = now
+        return deduped
 
     @classmethod
-    def resolve_application(cls, query: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+    def resolve_application(cls, query: str) -> Tuple[bool, Optional[ApplicationTarget], str]:
         """Resolve a user query to an application candidate with deterministic ranking."""
         raw_norm = cls.normalize_query(query)
         if not raw_norm:
             return False, None, "Application query is empty."
 
         candidates = cls.discover_all_applications()
-        scored: List[Tuple[float, Dict[str, Any]]] = []
+        scored: List[Tuple[float, ApplicationTarget]] = []
 
         for cand in candidates:
-            ident = cand["identifier"].lower()
-            dname = cand["display_name"].lower()
+            ident = cand.identifier.lower()
+            dname = cand.display_name.lower()
             score = 0.0
 
             # Exact match
@@ -416,17 +632,18 @@ class WindowsApplicationResolver:
             return False, None, f"Application '{query}' could not be resolved to any installed application on this system."
 
         # Sort by score descending, then shortest display_name, then alphabetical
-        scored.sort(key=lambda x: (-x[0], len(x[1]["display_name"]), x[1]["display_name"]))
+        scored.sort(key=lambda x: (-x[0], len(x[1].display_name), x[1].display_name))
 
         best_score, best_cand = scored[0]
         if best_score < 0.65:
             return False, None, f"Application '{query}' could not be resolved with sufficient confidence."
 
-        return True, best_cand, f"Resolved to '{best_cand['display_name']}' ({best_cand['type']})."
+        kind_label = "packaged" if best_cand.kind == "packaged" else "win32"
+        return True, best_cand, f"Resolved to '{best_cand.display_name}' ({kind_label})."
 
 
 class DesktopActivationManager:
-    """Autonomous desktop activation manager supporting arbitrary installed applications."""
+    """Autonomous desktop activation manager supporting arbitrary installed Win32 and Packaged applications."""
 
     @classmethod
     def is_packaged_appx_alias(cls, exe_path: str) -> bool:
@@ -436,7 +653,7 @@ class DesktopActivationManager:
         return norm.startswith(windows_apps)
 
     @classmethod
-    def activate_application(cls, query: str, timeout_seconds: float = 3.0) -> Tuple[bool, Dict[str, Any]]:
+    def activate_application(cls, query: str, timeout_seconds: float = 4.0) -> Tuple[bool, Dict[str, Any]]:
         """Resolve arbitrary installed application query and activate it."""
         ok, resolved_cand, msg = WindowsApplicationResolver.resolve_application(query)
         if not ok or not resolved_cand:
@@ -446,11 +663,55 @@ class DesktopActivationManager:
                 "error": msg,
             }
 
-        display_name = resolved_cand["display_name"]
-        target = resolved_cand["target"]
-        cand_type = resolved_cand["type"]
+        display_name = resolved_cand.display_name if isinstance(resolved_cand, ApplicationTarget) else resolved_cand["display_name"]
+        target = resolved_cand.target if isinstance(resolved_cand, ApplicationTarget) else resolved_cand["target"]
+        cand_kind = resolved_cand.kind if isinstance(resolved_cand, ApplicationTarget) else resolved_cand.get("kind", resolved_cand.get("type", "win32"))
+        cand_type = resolved_cand.metadata.get("type") if isinstance(resolved_cand, ApplicationTarget) else resolved_cand.get("type", "")
 
-        # Strategy A: Start Menu Shortcut (.lnk)
+        # Strategy A: Packaged AppX / MSIX Application Activation
+        if cand_kind == "packaged" or cand_type == "packaged":
+            try:
+                if sys.platform == "win32":
+                    subprocess.Popen(
+                        ["explorer.exe", rf"shell:AppsFolder\{target}"],
+                        shell=False,
+                        creationflags=0,
+                    )
+                else:
+                    subprocess.Popen(["explorer.exe", rf"shell:AppsFolder\{target}"], shell=False)
+
+                app_id = resolved_cand.app_id if isinstance(resolved_cand, ApplicationTarget) else resolved_cand.get("app_id", "")
+                verified, win_info = verify_interactive_window(
+                    target_name=display_name,
+                    title_keywords=[display_name.lower(), (app_id or "").lower()],
+                    timeout_seconds=timeout_seconds,
+                )
+                if not verified:
+                    return False, {
+                        "action": "launch_application",
+                        "target": display_name,
+                        "kind": "packaged",
+                        "aumid": target,
+                        "error": f"Packaged application '{display_name}' was initiated, but no visible window appeared within {timeout_seconds} seconds.",
+                    }
+                return True, {
+                    "action": "launch_application",
+                    "target": display_name,
+                    "kind": "packaged",
+                    "aumid": target,
+                    "pid": win_info.get("pid") if win_info else None,
+                    "window_title": win_info.get("window_title") if win_info else display_name,
+                }
+            except Exception as exc:
+                return False, {
+                    "action": "launch_application",
+                    "target": display_name,
+                    "kind": "packaged",
+                    "aumid": target,
+                    "error": f"Failed to activate packaged application '{display_name}': {exc}",
+                }
+
+        # Strategy B: Start Menu Shortcut (.lnk)
         if cand_type == "shortcut" and os.path.isfile(target):
             try:
                 if sys.platform == "win32":
@@ -480,7 +741,7 @@ class DesktopActivationManager:
             except Exception as exc:
                 return False, {"target": display_name, "error": f"Failed to activate shortcut for '{display_name}': {exc}"}
 
-        # Strategy B: Builtin or Direct Target
+        # Strategy C: Builtin or Direct Win32 Target
         target_name = display_name
         exe_name = Path(target).name if os.path.isfile(target) else target
         return cls.activate_target(
@@ -580,21 +841,14 @@ class DesktopActivationManager:
                 "error": f"Executable '{exe_name}' for '{raw}' could not be located on the system.",
             }
 
-        # 4. Strategy: Packaged Modern AppX Execution Alias (Windows 11 Paint, etc.)
+        # 4. Strategy: Packaged Modern AppX Execution Alias (WindowsApps)
         if cls.is_packaged_appx_alias(exe_path):
             stem = Path(exe_path).stem.lower()
             try:
-                if stem in ("mspaint", "paint"):
-                    subprocess.Popen(
-                        ["explorer.exe", r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App"],
-                        shell=False,
-                        creationflags=0,
-                    )
-                else:
-                    try:
-                        os.startfile(exe_path)
-                    except Exception:
-                        subprocess.Popen([exe_path], shell=False, creationflags=0)
+                try:
+                    os.startfile(exe_path)
+                except Exception:
+                    subprocess.Popen([exe_path], shell=False, creationflags=0)
 
                 verified, win_info = verify_interactive_window(
                     target_name=raw,
