@@ -42,6 +42,8 @@ dependencies = [
     "tomli>=2.0; python_version < '3.11'",
     "tomlkit>=0.12",
     "websockets>=15.0.1",
+    "uiautomation>=2.0.29",
+    "pywinauto>=0.6.9",
 ]
 
 [project.optional-dependencies]
