@@ -18,6 +18,10 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
     # Remove trailing punctuation (e.g. '.', '!', '?')
     text = re.sub(r"[.!?]+$", "", text).strip()
 
+    # 0. Direct bare URL input (e.g. "https://www.youtube.com/", "http://localhost:3000")
+    if re.fullmatch(r"https?://\S+", user_text.strip()):
+        return "open_url", {"url": user_text.strip(), "browser": "default"}
+
     # 1. Duplicate / redundant target normalization (e.g. "open youtube in youtube", "open google in google")
     duplicate_match = re.fullmatch(
         r"(?:open|launch|start|navigate\s+to|go\s+to)\s+(https?://\S+|youtube|google|github|reddit|wikipedia|[\w.-]+\.[a-z]{2,}(?:/\S*)?)\s+in\s+\1(?:\s+browser|\s+app)?",
