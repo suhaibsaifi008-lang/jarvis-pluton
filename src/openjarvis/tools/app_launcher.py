@@ -8,14 +8,19 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import urllib.parse
 from ctypes import wintypes
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+if sys.platform == "win32":
+    import winreg
 
 from openjarvis.core.registry import ToolRegistry
 from openjarvis.core.types import ToolResult
@@ -23,7 +28,7 @@ from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 logger = logging.getLogger(__name__)
 
-# Safe application allowlist on Windows: canonical key -> (display_name, exe_name)
+# Fallback reference mappings for backwards compatibility
 _SAFE_WINDOWS_APPS: Dict[str, Tuple[str, str]] = {
     "paint": ("Paint", "mspaint.exe"),
     "mspaint": ("Paint", "mspaint.exe"),
@@ -76,9 +81,10 @@ _EDGE_CANDIDATE_PATHS = [
 ]
 
 
-# Win32 desktop introspection
+# Win32 desktop introspection setup
 if sys.platform == "win32":
     _user32 = ctypes.windll.user32
+    _kernel32 = ctypes.windll.kernel32
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     _user32.EnumDesktopWindows.argtypes = [wintypes.HANDLE, _WNDENUMPROC, wintypes.LPARAM]
@@ -104,6 +110,39 @@ if sys.platform == "win32":
 
     _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetClassNameW.restype = ctypes.c_int
+
+
+def get_windows_environment_diagnostics() -> Dict[str, Any]:
+    """Inspect and report the host Windows execution environment."""
+    diag: Dict[str, Any] = {
+        "platform": sys.platform,
+        "pid": os.getpid(),
+        "username": os.environ.get("USERNAME", "unknown"),
+        "interactive_desktop_accessible": False,
+    }
+
+    if sys.platform == "win32":
+        try:
+            diag["windows_version"] = str(sys.getwindowsversion())
+        except Exception:
+            pass
+
+        try:
+            sess_id = wintypes.DWORD()
+            _kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sess_id))
+            diag["session_id"] = sess_id.value
+        except Exception:
+            diag["session_id"] = None
+
+        try:
+            hdesk = _user32.OpenInputDesktop(0, False, 0x0100)
+            if hdesk:
+                diag["interactive_desktop_accessible"] = True
+                _user32.CloseDesktop(hdesk)
+        except Exception:
+            pass
+
+    return diag
 
 
 def list_interactive_windows() -> List[Dict[str, Any]]:
@@ -176,18 +215,19 @@ def verify_interactive_window(
                 pid = w["pid"]
                 title = w["title"]
                 title_lower = title.lower()
+                cls_name = w.get("class", "")
 
                 if expected_pid and pid == expected_pid:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
 
                 if any(kw in title_lower for kw in keywords):
-                    return True, {"pid": pid, "window_title": title, "image": exe_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
 
                 if "calc" in target_lower and "calculator" in title_lower:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
 
                 if "paint" in target_lower and "paint" in title_lower:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
 
                 if "explorer" in target_lower and (
                     "file explorer" in title_lower
@@ -196,9 +236,9 @@ def verify_interactive_window(
                     or "downloads" in title_lower
                     or "documents" in title_lower
                     or (user_base and user_base in title_lower)
-                    or (w.get("class") in ("CabinetWClass", "ExploreWClass", "Progman"))
+                    or (cls_name in ("CabinetWClass", "ExploreWClass", "Progman"))
                 ):
-                    return True, {"pid": pid, "window_title": "File Explorer", "image": exe_name}
+                    return True, {"pid": pid, "window_title": "File Explorer", "image": exe_name, "class": cls_name}
         except Exception:
             pass
         time.sleep(poll_interval)
@@ -242,77 +282,234 @@ def find_edge_executable() -> Optional[str]:
     return None
 
 
-def sanitize_url(raw_url: str) -> Optional[str]:
-    """Validate and normalize a user-provided URL."""
-    url = (raw_url or "").strip()
-    if not url:
-        return None
+class WindowsApplicationResolver:
+    """Discovers, normalizes, and resolves arbitrary installed Windows applications dynamically."""
 
-    # Handle domain shortcuts
-    shortcuts = {
-        "youtube": "https://www.youtube.com/",
-        "youtube.com": "https://www.youtube.com/",
-        "www.youtube.com": "https://www.youtube.com/",
-        "google": "https://www.google.com/",
-        "google.com": "https://www.google.com/",
-        "www.google.com": "https://www.google.com/",
-        "github": "https://www.github.com/",
-        "github.com": "https://www.github.com/",
-        "www.github.com": "https://www.github.com/",
-        "reddit": "https://www.reddit.com/",
-        "reddit.com": "https://www.reddit.com/",
-        "www.reddit.com": "https://www.reddit.com/",
-        "wikipedia": "https://www.wikipedia.org/",
-        "wikipedia.org": "https://www.wikipedia.org/",
-        "www.wikipedia.org": "https://www.wikipedia.org/",
-    }
-    shortcut = shortcuts.get(url.lower())
-    if shortcut:
-        return shortcut
+    @classmethod
+    def normalize_query(cls, query: str) -> str:
+        """Strip conversational prefixes/suffixes and normalize whitespace."""
+        q = (query or "").strip().lower()
+        q = re.sub(r"^(open|launch|start|run|show|execute)\s+", "", q)
+        q = re.sub(r"^(the|a|an)\s+", "", q)
+        q = re.sub(r"\s+(application|app|program)$", "", q)
+        return q.strip()
 
-    if not url.startswith("http://") and not url.startswith("https://"):
-        if "." in url and not url.startswith("/"):
-            url = "https://" + url
-        else:
-            return None
+    @classmethod
+    def discover_all_applications(cls) -> List[Dict[str, Any]]:
+        """Collect all installed applications from Start Menu, App Paths, WindowsApps, and System."""
+        candidates: List[Dict[str, Any]] = []
 
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return None
+        # 1. Start Menu Shortcuts (.lnk)
+        start_paths = [
+            os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+            os.path.expandvars(r"%ALLUSERSPROFILE%\Microsoft\Windows\Start Menu\Programs"),
+        ]
+        for base in start_paths:
+            if not os.path.isdir(base):
+                continue
+            for root, _, files in os.walk(base):
+                for f in files:
+                    if f.lower().endswith(".lnk"):
+                        name = f[:-4].strip()
+                        full = os.path.join(root, f)
+                        candidates.append({
+                            "display_name": name,
+                            "type": "shortcut",
+                            "target": full,
+                            "identifier": name.lower(),
+                        })
 
-    return url
+        # 2. Registry App Paths (HKLM & HKCU)
+        if sys.platform == "win32":
+            for root_key in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(root_key, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths") as key:
+                        num_subkeys, _, _ = winreg.QueryInfoKey(key)
+                        for i in range(num_subkeys):
+                            try:
+                                subkey_name = winreg.EnumKey(key, i)
+                                with winreg.OpenKey(key, subkey_name) as subkey:
+                                    val, _ = winreg.QueryValueEx(subkey, "")
+                                    if val and os.path.isfile(val):
+                                        stem = subkey_name.lower().replace(".exe", "")
+                                        candidates.append({
+                                            "display_name": stem.capitalize(),
+                                            "type": "executable",
+                                            "target": val,
+                                            "identifier": stem,
+                                        })
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+
+        # 3. WindowsApps Execution Aliases
+        win_apps = os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps")
+        if os.path.isdir(win_apps):
+            for f in os.listdir(win_apps):
+                if f.lower().endswith(".exe"):
+                    stem = f[:-4].lower()
+                    full = os.path.join(win_apps, f)
+                    candidates.append({
+                        "display_name": stem.capitalize(),
+                        "type": "appx_alias",
+                        "target": full,
+                        "identifier": stem,
+                    })
+
+        # 4. Standard Built-in Utilities
+        builtins = [
+            ("Calculator", "calc.exe", "calc"),
+            ("Paint", "mspaint.exe", "mspaint"),
+            ("File Explorer", "explorer.exe", "explorer"),
+            ("Notepad", "notepad.exe", "notepad"),
+            ("Task Manager", "taskmgr.exe", "taskmgr"),
+            ("Command Prompt", "cmd.exe", "cmd"),
+            ("PowerShell", "powershell.exe", "powershell"),
+        ]
+        for dname, exe, ident in builtins:
+            candidates.append({
+                "display_name": dname,
+                "type": "builtin",
+                "target": exe,
+                "identifier": ident,
+            })
+
+        return candidates
+
+    @classmethod
+    def resolve_application(cls, query: str) -> Tuple[bool, Optional[Dict[str, Any]], str]:
+        """Resolve a user query to an application candidate with deterministic ranking."""
+        raw_norm = cls.normalize_query(query)
+        if not raw_norm:
+            return False, None, "Application query is empty."
+
+        candidates = cls.discover_all_applications()
+        scored: List[Tuple[float, Dict[str, Any]]] = []
+
+        for cand in candidates:
+            ident = cand["identifier"].lower()
+            dname = cand["display_name"].lower()
+            score = 0.0
+
+            # Exact match
+            if raw_norm == ident or raw_norm == dname:
+                score = 1.0
+            # Query is prefix or whole word in display name
+            elif dname.startswith(raw_norm) or ident.startswith(raw_norm):
+                score = 0.85 + (len(raw_norm) / max(len(dname), len(ident))) * 0.1
+            # Substring match
+            elif raw_norm in dname or raw_norm in ident:
+                score = 0.70 + (len(raw_norm) / max(len(dname), len(ident))) * 0.1
+            else:
+                # SequenceMatcher fuzzy ratio
+                r1 = SequenceMatcher(None, raw_norm, ident).ratio()
+                r2 = SequenceMatcher(None, raw_norm, dname).ratio()
+                max_r = max(r1, r2)
+                if max_r >= 0.75:
+                    score = max_r * 0.75
+
+            if score > 0.60:
+                scored.append((score, cand))
+
+        if not scored:
+            return False, None, f"Application '{query}' could not be resolved to any installed application on this system."
+
+        # Sort by score descending, then shortest display_name, then alphabetical
+        scored.sort(key=lambda x: (-x[0], len(x[1]["display_name"]), x[1]["display_name"]))
+
+        best_score, best_cand = scored[0]
+        if best_score < 0.65:
+            return False, None, f"Application '{query}' could not be resolved with sufficient confidence."
+
+        return True, best_cand, f"Resolved to '{best_cand['display_name']}' ({best_cand['type']})."
 
 
 class DesktopActivationManager:
-    """Dynamic discovery and activation manager for arbitrary installed applications, shell resources, files, folders, and URIs."""
+    """Autonomous desktop activation manager supporting arbitrary installed applications."""
 
-    @staticmethod
-    def is_packaged_appx_alias(exe_path: str) -> bool:
-        """Check if an executable path is a Windows Modern AppX execution alias."""
-        if not exe_path or sys.platform != "win32":
-            return False
+    @classmethod
+    def is_packaged_appx_alias(cls, exe_path: str) -> bool:
+        """Determine if an executable path resides in the WindowsApps alias directory."""
         norm = os.path.normpath(exe_path).lower()
-        return "microsoft\\windowsapps" in norm or "windowsapps" in norm
+        windows_apps = os.path.normpath(os.path.expandvars(r"%LOCALAPPDATA%\Microsoft\WindowsApps")).lower()
+        return norm.startswith(windows_apps)
+
+    @classmethod
+    def activate_application(cls, query: str, timeout_seconds: float = 3.0) -> Tuple[bool, Dict[str, Any]]:
+        """Resolve arbitrary installed application query and activate it."""
+        ok, resolved_cand, msg = WindowsApplicationResolver.resolve_application(query)
+        if not ok or not resolved_cand:
+            return False, {
+                "action": "launch_application",
+                "target": query,
+                "error": msg,
+            }
+
+        display_name = resolved_cand["display_name"]
+        target = resolved_cand["target"]
+        cand_type = resolved_cand["type"]
+
+        # Strategy A: Start Menu Shortcut (.lnk)
+        if cand_type == "shortcut" and os.path.isfile(target):
+            try:
+                if sys.platform == "win32":
+                    os.startfile(target)
+                else:
+                    subprocess.Popen([target], shell=False)
+
+                verified, win_info = verify_interactive_window(
+                    target_name=display_name,
+                    exe_name=Path(target).stem,
+                    title_keywords=[display_name.lower(), Path(target).stem.lower()],
+                    timeout_seconds=timeout_seconds,
+                )
+                if not verified:
+                    return False, {
+                        "action": "launch_application",
+                        "target": display_name,
+                        "error": f"Shortcut for '{display_name}' was initiated, but no visible window appeared within {timeout_seconds} seconds.",
+                    }
+                return True, {
+                    "action": "launch_application",
+                    "target": display_name,
+                    "shortcut": target,
+                    "pid": win_info.get("pid") if win_info else None,
+                    "window_title": win_info.get("window_title") if win_info else None,
+                }
+            except Exception as exc:
+                return False, {"target": display_name, "error": f"Failed to activate shortcut for '{display_name}': {exc}"}
+
+        # Strategy B: Builtin or Direct Target
+        target_name = display_name
+        exe_name = Path(target).name if os.path.isfile(target) else target
+        return cls.activate_target(
+            target_name=target_name,
+            exe_name=exe_name,
+            title_keywords=[display_name.lower(), Path(target).stem.lower()],
+            timeout_seconds=timeout_seconds,
+        )
 
     @classmethod
     def activate_target(
         cls,
         target_name: str,
-        exe_name: str,
+        exe_name: str = "",
         title_keywords: Optional[List[str]] = None,
         timeout_seconds: float = 3.0,
     ) -> Tuple[bool, Dict[str, Any]]:
-        """Dynamically select and execute the appropriate activation strategy for any target."""
+        """Dynamically select and execute an activation strategy for arbitrary targets."""
         raw = target_name.strip()
-        keywords = list(title_keywords or [])
+        keywords = title_keywords or [raw.lower(), exe_name.lower()]
 
-        # 1. Strategy: Shell Resource (e.g. shell:AppsFolder\..., shell:Personal)
+        # 1. Strategy: Shell Resources (e.g. shell:AppsFolder\..., shell:Personal)
         if raw.lower().startswith("shell:"):
             try:
                 subprocess.Popen(["explorer.exe", raw], shell=False, creationflags=0)
                 verified, win_info = verify_interactive_window(
                     target_name=raw,
-                    title_keywords=keywords or ["paint", "explorer", "this pc", "calculator"],
+                    exe_name="explorer.exe",
+                    title_keywords=keywords,
                     timeout_seconds=timeout_seconds,
                 )
                 if not verified:
@@ -335,6 +532,12 @@ class DesktopActivationManager:
             target_folder = os.environ.get("USERPROFILE", r"C:\Windows")
             try:
                 subprocess.Popen(["explorer.exe", target_folder], shell=False, creationflags=0)
+                try:
+                    if sys.platform == "win32":
+                        os.startfile(target_folder)
+                except Exception:
+                    pass
+
                 verified, win_info = verify_interactive_window(
                     target_name="File Explorer",
                     exe_name="explorer.exe",
@@ -352,7 +555,7 @@ class DesktopActivationManager:
                     "target": "File Explorer",
                     "executable": r"C:\Windows\explorer.exe",
                     "pid": win_info.get("pid") if win_info else None,
-                    "window_title": win_info.get("window_title") if win_info else None,
+                    "window_title": win_info.get("window_title") if win_info else "File Explorer",
                 }
             except Exception as exc:
                 return False, {"target": "File Explorer", "error": f"Failed to launch File Explorer: {exc}"}
@@ -367,6 +570,9 @@ class DesktopActivationManager:
                     exe_path = cand
                     break
 
+        if not exe_path and os.path.isfile(exe_name):
+            exe_path = exe_name
+
         if not exe_path:
             return False, {
                 "action": "launch_application",
@@ -378,12 +584,17 @@ class DesktopActivationManager:
         if cls.is_packaged_appx_alias(exe_path):
             stem = Path(exe_path).stem.lower()
             try:
-                appx_targets = {
-                    "mspaint": r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App",
-                    "calc": r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
-                }
-                shell_target = appx_targets.get(stem, f"shell:AppsFolder\\{stem}")
-                subprocess.Popen(["explorer.exe", shell_target], shell=False, creationflags=0)
+                if stem in ("mspaint", "paint"):
+                    subprocess.Popen(
+                        ["explorer.exe", r"shell:AppsFolder\Microsoft.Paint_8wekyb3d8bbwe!App"],
+                        shell=False,
+                        creationflags=0,
+                    )
+                else:
+                    try:
+                        os.startfile(exe_path)
+                    except Exception:
+                        subprocess.Popen([exe_path], shell=False, creationflags=0)
 
                 verified, win_info = verify_interactive_window(
                     target_name=raw,
@@ -391,12 +602,13 @@ class DesktopActivationManager:
                     title_keywords=keywords or [raw.lower(), stem],
                     timeout_seconds=timeout_seconds,
                 )
+
                 if not verified:
                     return False, {
                         "action": "launch_application",
                         "target": raw,
                         "executable": exe_path,
-                        "error": f"{raw} process was initiated, but no visible window appeared on the interactive desktop within {timeout_seconds} seconds.",
+                        "error": f"{raw} was initiated, but no visible window appeared on the interactive desktop within {timeout_seconds} seconds.",
                     }
                 return True, {
                     "action": "launch_application",
@@ -447,7 +659,7 @@ class DesktopActivationManager:
 
 @ToolRegistry.register("launch_application")
 class LaunchApplicationTool(BaseTool):
-    """Launch a safe local Windows desktop application."""
+    """Launch any installed local Windows desktop application dynamically."""
 
     tool_id = "launch_application"
 
@@ -456,8 +668,8 @@ class LaunchApplicationTool(BaseTool):
         return ToolSpec(
             name="launch_application",
             description=(
-                "Launch a safe local desktop application on the host machine "
-                "(e.g. Paint, File Explorer, Calculator, Notepad)."
+                "Launch an installed local desktop application on the host machine "
+                "(e.g. Paint, File Explorer, Calculator, Notepad, Copilot, Spotify, Discord, Chrome)."
             ),
             parameters={
                 "type": "object",
@@ -466,7 +678,7 @@ class LaunchApplicationTool(BaseTool):
                         "type": "string",
                         "description": (
                             "Name of the application to launch (e.g. 'paint', 'file explorer', "
-                            "'calculator', 'notepad')."
+                            "'calculator', 'notepad', 'copilot', 'spotify', 'chrome')."
                         ),
                     },
                 },
@@ -476,7 +688,7 @@ class LaunchApplicationTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
-        raw_app = str(params.get("application", "")).strip().lower()
+        raw_app = str(params.get("application", "")).strip()
         if not raw_app:
             return ToolResult(
                 tool_name="launch_application",
@@ -487,24 +699,8 @@ class LaunchApplicationTool(BaseTool):
                 success=False,
             )
 
-        match = _SAFE_WINDOWS_APPS.get(raw_app)
-        if not match:
-            return ToolResult(
-                tool_name="launch_application",
-                content=json.dumps({
-                    "success": False,
-                    "error": f"Application '{raw_app}' is not in the safe allowlist. Supported applications include: Paint, File Explorer, Calculator, Notepad.",
-                }),
-                success=False,
-            )
-
-        display_name, exe_name = match
-        keywords = _APP_TITLE_KEYWORDS.get(raw_app, [raw_app, display_name])
-
-        success, result_data = DesktopActivationManager.activate_target(
-            target_name=display_name,
-            exe_name=exe_name,
-            title_keywords=keywords,
+        success, result_data = DesktopActivationManager.activate_application(
+            query=raw_app,
             timeout_seconds=3.0,
         )
 
@@ -519,7 +715,7 @@ class LaunchApplicationTool(BaseTool):
 
 @ToolRegistry.register("open_url")
 class OpenUrlTool(BaseTool):
-    """Open a web URL in the user's desktop browser (e.g. Brave, Chrome, Edge, or default browser)."""
+    """Open a URL in a desktop browser with real interactive window verification."""
 
     tool_id = "open_url"
 
@@ -528,19 +724,19 @@ class OpenUrlTool(BaseTool):
         return ToolSpec(
             name="open_url",
             description=(
-                "Open a validated web URL in the user's desktop browser on Windows "
-                "(e.g. Brave, Chrome, Edge, or system default browser)."
+                "Open a URL in the user's desktop browser (e.g. Brave, Chrome, Edge, or Default Browser). "
+                "Ensures the browser process is spawned and interactive window appears."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "The URL to navigate to (e.g. 'https://www.youtube.com/').",
+                        "description": "The URL to open (e.g. 'https://www.youtube.com/', 'https://www.google.com').",
                     },
                     "browser": {
                         "type": "string",
-                        "description": "Specific browser to use ('brave', 'chrome', 'edge', or 'default').",
+                        "description": "Preferred browser: 'brave', 'chrome', 'edge', or 'default'. Defaults to 'default'.",
                     },
                 },
                 "required": ["url"],
@@ -550,21 +746,56 @@ class OpenUrlTool(BaseTool):
 
     def execute(self, **params: Any) -> ToolResult:
         raw_url = str(params.get("url", "")).strip()
-        browser_choice = str(params.get("browser", "")).strip().lower()
+        preferred_browser = str(params.get("browser", "default")).strip().lower()
 
-        valid_url = sanitize_url(raw_url)
-        if not valid_url:
+        if not raw_url:
             return ToolResult(
                 tool_name="open_url",
                 content=json.dumps({
                     "success": False,
-                    "error": f"Invalid URL '{raw_url}'. Only valid http/https URLs are permitted.",
+                    "error": "URL parameter must not be empty.",
+                }),
+                success=False,
+            )
+
+        # Normalize URL
+        if "://" in raw_url:
+            if not raw_url.startswith(("http://", "https://")):
+                return ToolResult(
+                    tool_name="open_url",
+                    content=json.dumps({
+                        "success": False,
+                        "error": f"Invalid or unsupported URL scheme: {raw_url}",
+                    }),
+                    success=False,
+                )
+            valid_url = raw_url
+        elif raw_url.lower() in ("youtube", "youtube.com"):
+            valid_url = "https://www.youtube.com/"
+        elif raw_url.lower() in ("google", "google.com"):
+            valid_url = "https://www.google.com/"
+        elif raw_url.lower() in ("github", "github.com"):
+            valid_url = "https://github.com/"
+        elif raw_url.lower() in ("reddit", "reddit.com"):
+            valid_url = "https://www.reddit.com/"
+        elif raw_url.lower() in ("wikipedia", "wikipedia.org"):
+            valid_url = "https://www.wikipedia.org/"
+        else:
+            valid_url = f"https://{raw_url}"
+
+        parsed = urllib.parse.urlparse(valid_url)
+        if not parsed.scheme or not parsed.netloc:
+            return ToolResult(
+                tool_name="open_url",
+                content=json.dumps({
+                    "success": False,
+                    "error": f"Invalid URL format: {raw_url}",
                 }),
                 success=False,
             )
 
         # 1. Brave Browser
-        if browser_choice in ("brave", "brave browser"):
+        if preferred_browser == "brave":
             brave_path = find_brave_executable()
             if not brave_path:
                 return ToolResult(
@@ -574,7 +805,7 @@ class OpenUrlTool(BaseTool):
                         "action": "open_url",
                         "browser": "Brave",
                         "url": valid_url,
-                        "error": "Brave browser is not installed or executable was not found on this system.",
+                        "error": "Brave browser executable was not found on this system.",
                     }),
                     success=False,
                 )
@@ -640,13 +871,13 @@ class OpenUrlTool(BaseTool):
                         "action": "open_url",
                         "browser": "Brave",
                         "url": valid_url,
-                        "error": f"Failed to launch Brave browser: {exc}",
+                        "error": f"Failed to launch Brave: {exc}",
                     }),
                     success=False,
                 )
 
         # 2. Google Chrome
-        if browser_choice in ("chrome", "google chrome"):
+        if preferred_browser == "chrome":
             chrome_path = find_chrome_executable()
             if not chrome_path:
                 return ToolResult(
@@ -656,7 +887,7 @@ class OpenUrlTool(BaseTool):
                         "action": "open_url",
                         "browser": "Chrome",
                         "url": valid_url,
-                        "error": "Google Chrome is not installed or executable was not found on this system.",
+                        "error": "Google Chrome executable was not found on this system.",
                     }),
                     success=False,
                 )
@@ -728,7 +959,7 @@ class OpenUrlTool(BaseTool):
                 )
 
         # 3. Microsoft Edge
-        if browser_choice in ("edge", "msedge", "microsoft edge"):
+        if preferred_browser == "edge":
             edge_path = find_edge_executable()
             if not edge_path:
                 return ToolResult(
@@ -738,7 +969,7 @@ class OpenUrlTool(BaseTool):
                         "action": "open_url",
                         "browser": "Edge",
                         "url": valid_url,
-                        "error": "Microsoft Edge is not installed or executable was not found on this system.",
+                        "error": "Microsoft Edge executable was not found on this system.",
                     }),
                     success=False,
                 )
@@ -824,6 +1055,19 @@ class OpenUrlTool(BaseTool):
                 timeout_seconds=3.0,
             )
 
+            if not verified:
+                return ToolResult(
+                    tool_name="open_url",
+                    content=json.dumps({
+                        "success": False,
+                        "action": "open_url",
+                        "browser": "default",
+                        "url": valid_url,
+                        "error": f"URL '{valid_url}' was opened, but no visible browser window appeared on the interactive desktop within 3 seconds.",
+                    }),
+                    success=False,
+                )
+
             return ToolResult(
                 tool_name="open_url",
                 content=json.dumps({
@@ -849,7 +1093,7 @@ class OpenUrlTool(BaseTool):
                     "action": "open_url",
                     "browser": "default",
                     "url": valid_url,
-                    "error": f"Failed to open default browser: {exc}",
+                    "error": f"Failed to open URL in default browser: {exc}",
                 }),
                 success=False,
             )

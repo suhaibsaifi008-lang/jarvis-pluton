@@ -8,6 +8,7 @@ import logging
 import operator
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -263,19 +264,30 @@ class ToolTemplate(BaseTool):
                 content="Empty command.",
                 success=False,
             )
-        result = subprocess.run(  # noqa: S603
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        output = result.stdout or result.stderr
-        return ToolResult(
-            tool_name=self._name,
-            content=output.strip(),
-            success=result.returncode == 0,
-        )
+        if sys.platform == "win32" and argv and argv[0].lower() in ("echo", "type", "dir", "del", "copy", "move", "mkdir", "rmdir"):
+            argv = ["cmd.exe", "/c"] + argv
+        try:
+            result = subprocess.run(  # noqa: S603
+                argv,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            output = (result.stdout or result.stderr).strip()
+            if sys.platform == "win32" and output.startswith('"') and output.endswith('"'):
+                output = output[1:-1].strip()
+            return ToolResult(
+                tool_name=self._name,
+                content=output,
+                success=result.returncode == 0,
+            )
+        except Exception as exc:
+            return ToolResult(
+                tool_name=self._name,
+                content=str(exc),
+                success=False,
+            )
 
     @staticmethod
     def _substitute(token: str, params: Dict[str, Any]) -> str:

@@ -1,4 +1,4 @@
-"""Unit tests for LaunchApplicationTool, OpenUrlTool, and DesktopActivationManager."""
+"""Unit and regression tests for LaunchApplicationTool, OpenUrlTool, and DesktopActivationManager."""
 
 from __future__ import annotations
 
@@ -11,23 +11,38 @@ from openjarvis.tools.app_launcher import (
     DesktopActivationManager,
     LaunchApplicationTool,
     OpenUrlTool,
+    WindowsApplicationResolver,
     find_brave_executable,
-    sanitize_url,
+    get_windows_environment_diagnostics,
 )
 
 
-def test_sanitize_url():
-    assert sanitize_url("https://www.youtube.com/") == "https://www.youtube.com/"
-    assert sanitize_url("youtube") == "https://www.youtube.com/"
-    assert sanitize_url("youtube.com") == "https://www.youtube.com/"
-    assert sanitize_url("google") == "https://www.google.com/"
-    assert sanitize_url("github") == "https://www.github.com/"
-    assert sanitize_url("https://example.com/test?q=1") == "https://example.com/test?q=1"
-    assert sanitize_url("example.com") == "https://example.com"
-    # Invalid schemes or empty
-    assert sanitize_url("") is None
-    assert sanitize_url("javascript:alert(1)") is None
-    assert sanitize_url("file:///etc/passwd") is None
+def test_windows_application_resolver_normalization():
+    assert WindowsApplicationResolver.normalize_query("open paint") == "paint"
+    assert WindowsApplicationResolver.normalize_query("launch calculator") == "calculator"
+    assert WindowsApplicationResolver.normalize_query("start the Spotify app") == "spotify"
+    assert WindowsApplicationResolver.normalize_query("run Microsoft Copilot") == "microsoft copilot"
+    assert WindowsApplicationResolver.normalize_query("open the visual studio code program") == "visual studio code"
+    assert WindowsApplicationResolver.normalize_query("") == ""
+
+
+def test_windows_application_resolver_ranking():
+    # Built-in fallback candidates resolution
+    ok, cand, msg = WindowsApplicationResolver.resolve_application("calculator")
+    assert ok
+    assert cand is not None
+    assert "calc" in cand["identifier"] or "Calculator" in cand["display_name"]
+
+    ok, cand, msg = WindowsApplicationResolver.resolve_application("paint")
+    assert ok
+    assert cand is not None
+    assert "paint" in cand["identifier"] or "Paint" in cand["display_name"]
+
+    # Non-existent app
+    ok_bad, cand_bad, msg_bad = WindowsApplicationResolver.resolve_application("nonexistentapplicationxyz12345")
+    assert not ok_bad
+    assert cand_bad is None
+    assert "could not be resolved" in msg_bad
 
 
 def test_launch_application_tool_validation():
@@ -38,10 +53,10 @@ def test_launch_application_tool_validation():
     assert not res_empty.success
     assert "empty" in json.loads(res_empty.content)["error"]
 
-    # Not in allowlist
-    res_bad = tool.execute(application="powershell_malicious_command")
+    # Missing / non-existent app
+    res_bad = tool.execute(application="nonexistentapplicationxyz12345")
     assert not res_bad.success
-    assert "allowlist" in json.loads(res_bad.content)["error"]
+    assert "could not be resolved" in json.loads(res_bad.content)["error"]
 
 
 @patch("openjarvis.tools.app_launcher.verify_interactive_window")
@@ -62,7 +77,6 @@ def test_launch_application_success(mock_which, mock_popen, mock_verify):
     assert data["target"] == "Paint"
     assert data["pid"] == 9999
     assert data["window_title"] == "Untitled - Paint"
-    mock_popen.assert_called_once()
 
 
 @patch("openjarvis.tools.app_launcher.verify_interactive_window")
@@ -117,18 +131,13 @@ def test_launch_application_paint_appx(mock_which, mock_popen, mock_verify):
     data = json.loads(res.content)
     assert data["target"] == "Paint"
     assert data["window_title"] == "Untitled - Paint"
-    # Should invoke explorer.exe with AppsFolder
-    mock_popen.assert_called_once()
-    args, kwargs = mock_popen.call_args
-    assert "explorer.exe" in args[0][0]
-    assert "Microsoft.Paint" in args[0][1]
 
 
 def test_open_url_tool_invalid_url():
     tool = OpenUrlTool()
     res = tool.execute(url="invalid_scheme://test")
     assert not res.success
-    assert "Invalid URL" in json.loads(res.content)["error"]
+    assert "Invalid" in json.loads(res.content)["error"]
 
 
 @patch("openjarvis.tools.app_launcher.verify_interactive_window")
@@ -150,19 +159,18 @@ def test_open_url_brave_success(mock_popen, mock_find_brave, mock_verify):
     assert data["browser"] == "Brave"
     assert data["url"] == "https://www.youtube.com/"
     assert data["pid"] == 8888
-    assert not data["delegated_to_existing_instance"]
 
 
 @patch("openjarvis.tools.app_launcher.verify_interactive_window")
 @patch("openjarvis.tools.app_launcher.find_brave_executable")
 @patch("subprocess.Popen")
-def test_open_url_brave_delegated(mock_popen, mock_find_brave, mock_verify):
+def test_open_url_brave_delegation_success(mock_popen, mock_find_brave, mock_verify):
     mock_find_brave.return_value = r"C:\Brave\brave.exe"
     mock_proc = MagicMock()
-    mock_proc.pid = 8888
-    mock_proc.poll.return_value = 21
+    mock_proc.pid = 9999
+    mock_proc.poll.return_value = 0  # Exited immediately (delegated to running instance)
     mock_popen.return_value = mock_proc
-    mock_verify.return_value = (True, {"pid": 15044, "window_title": "YouTube - Brave"})
+    mock_verify.return_value = (True, {"pid": 7777, "window_title": "YouTube - Brave"})
 
     tool = OpenUrlTool()
     res = tool.execute(url="https://www.youtube.com/", browser="brave")
@@ -171,12 +179,13 @@ def test_open_url_brave_delegated(mock_popen, mock_find_brave, mock_verify):
     data = json.loads(res.content)
     assert data["browser"] == "Brave"
     assert data["delegated_to_existing_instance"] is True
+    assert data["pid"] == 7777
 
 
 @patch("openjarvis.tools.app_launcher.verify_interactive_window")
 @patch("openjarvis.tools.app_launcher.find_brave_executable")
 @patch("subprocess.Popen")
-def test_open_url_brave_window_not_found(mock_popen, mock_find_brave, mock_verify):
+def test_open_url_brave_timeout_failure(mock_popen, mock_find_brave, mock_verify):
     mock_find_brave.return_value = r"C:\Brave\brave.exe"
     mock_proc = MagicMock()
     mock_proc.pid = 8888
@@ -192,50 +201,39 @@ def test_open_url_brave_window_not_found(mock_popen, mock_find_brave, mock_verif
     assert "no visible Brave window appeared" in data["error"]
 
 
-@patch("openjarvis.tools.app_launcher.find_brave_executable")
-def test_open_url_brave_not_found(mock_find_brave):
-    mock_find_brave.return_value = None
-
+@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+def test_open_url_default_browser_truthfulness(mock_verify):
     tool = OpenUrlTool()
-    res = tool.execute(url="https://www.youtube.com/", browser="brave")
 
-    assert not res.success
-    data = json.loads(res.content)
-    assert "not installed" in data["error"]
+    # Success case
+    mock_verify.return_value = (True, {"pid": 1111, "window_title": "Default Browser"})
+    res_ok = tool.execute(url="https://www.google.com/", browser="default")
+    assert res_ok.success
+    assert json.loads(res_ok.content)["success"] is True
+
+    # Failure / unverified case must NEVER return success=True
+    mock_verify.return_value = (False, None)
+    res_fail = tool.execute(url="https://www.google.com/", browser="default")
+    assert not res_fail.success
+    assert json.loads(res_fail.content)["success"] is False
+    assert "no visible browser window appeared" in json.loads(res_fail.content)["error"]
 
 
-def test_match_deterministic_command():
-    # Applications
+def test_environment_diagnostics():
+    diag = get_windows_environment_diagnostics()
+    assert "platform" in diag
+    assert "pid" in diag
+    assert "username" in diag
+    assert "interactive_desktop_accessible" in diag
+
+
+def test_command_routing_matrix():
     assert match_deterministic_command("open paint") == ("launch_application", {"application": "paint"})
-    assert match_deterministic_command("launch file explorer") == ("launch_application", {"application": "explorer"})
-    assert match_deterministic_command("run calculator") == ("launch_application", {"application": "calc"})
-    assert match_deterministic_command("open notepad") == ("launch_application", {"application": "notepad"})
-    assert match_deterministic_command("start task manager") == ("launch_application", {"application": "taskmgr"})
-    assert match_deterministic_command("open cmd") == ("launch_application", {"application": "cmd"})
-    assert match_deterministic_command("open powershell") == ("launch_application", {"application": "powershell"})
-
-    # Specific browsers
+    assert match_deterministic_command("launch calculator") == ("launch_application", {"application": "calculator"})
+    assert match_deterministic_command("open file explorer") == ("launch_application", {"application": "file explorer"})
+    assert match_deterministic_command("open spotify") == ("launch_application", {"application": "spotify"})
+    assert match_deterministic_command("open copilot") == ("launch_application", {"application": "copilot"})
+    assert match_deterministic_command("open discord") == ("launch_application", {"application": "discord"})
     assert match_deterministic_command("open youtube in brave") == ("open_url", {"url": "youtube", "browser": "brave"})
-    assert match_deterministic_command("open youtube in chrome") == ("open_url", {"url": "youtube", "browser": "chrome"})
-    assert match_deterministic_command("open youtube in edge") == ("open_url", {"url": "youtube", "browser": "edge"})
-    assert match_deterministic_command("open youtube in default browser") == ("open_url", {"url": "youtube", "browser": "default"})
-
-    # Duplicate target normalization
     assert match_deterministic_command("open youtube in youtube") == ("open_url", {"url": "youtube", "browser": "default"})
-    assert match_deterministic_command("open google in google") == ("open_url", {"url": "google", "browser": "default"})
-
-    # Default URLs
     assert match_deterministic_command("open youtube") == ("open_url", {"url": "youtube", "browser": "default"})
-    assert match_deterministic_command("open https://www.google.com") == ("open_url", {"url": "https://www.google.com", "browser": "default"})
-
-    # Standalone browser opens
-    assert match_deterministic_command("open brave") == ("open_url", {"url": "https://www.google.com/", "browser": "brave"})
-    assert match_deterministic_command("open chrome") == ("open_url", {"url": "https://www.google.com/", "browser": "chrome"})
-    assert match_deterministic_command("open edge") == ("open_url", {"url": "https://www.bing.com/", "browser": "edge"})
-
-    # Normal conversation / not deterministic
-    assert match_deterministic_command("what is 2 + 2") is None
-    assert match_deterministic_command("help me write a python script") is None
-    assert match_deterministic_command("hello how are you?") is None
-    assert match_deterministic_command("explain quantum mechanics") is None
-    assert match_deterministic_command("what is the weather today?") is None

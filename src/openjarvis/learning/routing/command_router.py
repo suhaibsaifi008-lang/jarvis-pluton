@@ -1,4 +1,4 @@
-"""Deterministic command routing for safe, high-confidence OS actions."""
+"""Deterministic command routing for safe, high-confidence OS and application actions."""
 
 from __future__ import annotations
 
@@ -18,34 +18,7 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
     # Remove trailing punctuation (e.g. '.', '!', '?')
     text = re.sub(r"[.!?]+$", "", text).strip()
 
-    # 1. Application launches
-    # Paint
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:microsoft\s+paint|ms\s+paint|paint|mspaint)", text):
-        return "launch_application", {"application": "paint"}
-
-    # File Explorer
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:file\s+explorer|windows\s+explorer|explorer|files)", text):
-        return "launch_application", {"application": "explorer"}
-
-    # Calculator
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:microsoft\s+calculator|calculator|calc)", text):
-        return "launch_application", {"application": "calc"}
-
-    # Notepad
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:microsoft\s+notepad|notepad|text\s+editor)", text):
-        return "launch_application", {"application": "notepad"}
-
-    # Task Manager
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:task\s+manager|taskmgr)", text):
-        return "launch_application", {"application": "taskmgr"}
-
-    # Command Prompt / PowerShell
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:command\s+prompt|cmd)", text):
-        return "launch_application", {"application": "cmd"}
-    if re.fullmatch(r"(?:open|launch|start|run)\s+(?:powershell)", text):
-        return "launch_application", {"application": "powershell"}
-
-    # 2. Duplicate / redundant target normalization (e.g. "open youtube in youtube", "open google in google")
+    # 1. Duplicate / redundant target normalization (e.g. "open youtube in youtube", "open google in google")
     duplicate_match = re.fullmatch(
         r"(?:open|launch|start|navigate\s+to|go\s+to)\s+(https?://\S+|youtube|google|github|reddit|wikipedia|[\w.-]+\.[a-z]{2,}(?:/\S*)?)\s+in\s+\1(?:\s+browser|\s+app)?",
         text,
@@ -54,7 +27,7 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
         target = duplicate_match.group(1)
         return "open_url", {"url": target, "browser": "default"}
 
-    # 3. Specific named browser URL requests
+    # 2. Specific named browser URL requests
     # Brave
     brave_url_match = re.fullmatch(
         r"(?:open|launch|start|navigate\s+to|go\s+to)\s+(https?://\S+|youtube|google|github|reddit|wikipedia|[\w.-]+\.[a-z]{2,}(?:/\S*)?)\s+in\s+brave(?:\s+browser)?",
@@ -82,7 +55,7 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
         target = edge_url_match.group(1)
         return "open_url", {"url": target, "browser": "edge"}
 
-    # 4. Open browser standalone
+    # 3. Open browser standalone
     if re.fullmatch(r"(?:open|launch|start)\s+brave(?:\s+browser)?", text):
         return "open_url", {"url": "https://www.google.com/", "browser": "brave"}
     if re.fullmatch(r"(?:open|launch|start)\s+(?:google\s+)?chrome(?:\s+browser)?", text):
@@ -90,7 +63,7 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
     if re.fullmatch(r"(?:open|launch|start)\s+(?:microsoft\s+)?edge(?:\s+browser)?", text):
         return "open_url", {"url": "https://www.bing.com/", "browser": "edge"}
 
-    # 5. Default browser URL requests
+    # 4. Default browser URL requests
     # E.g. "open youtube", "open https://www.youtube.com", "open google in default browser"
     default_url_match = re.fullmatch(
         r"(?:open|launch|start|navigate\s+to|go\s+to)\s+(https?://\S+|youtube|google|github|reddit|wikipedia|[\w.-]+\.[a-z]{2,}(?:/\S*)?)(?:\s+in\s+(?:the\s+)?(?:default\s+browser|browser))?",
@@ -99,5 +72,18 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
     if default_url_match:
         target = default_url_match.group(1)
         return "open_url", {"url": target, "browser": "default"}
+
+    # 5. Generic application launches (Paint, File Explorer, Calculator, Notepad, Copilot, Spotify, Discord, etc.)
+    app_launch_match = re.fullmatch(
+        r"(?:open|launch|start)\s+(?:the\s+)?([a-zA-Z0-9\s._-]+)",
+        text,
+    )
+    if app_launch_match:
+        app_name = app_launch_match.group(1).strip()
+        # Ensure it's not a URL or search query with spaces like "open https://..."
+        if not app_name.startswith(("http://", "https://", "www.")) and "." not in app_name:
+            return "launch_application", {"application": app_name}
+        if app_name.endswith(".exe"):
+            return "launch_application", {"application": app_name[:-4]}
 
     return None

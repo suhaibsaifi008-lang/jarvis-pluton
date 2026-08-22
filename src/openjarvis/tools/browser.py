@@ -235,9 +235,9 @@ class _BrowserSession:
                 from openjarvis.core.config import load_config
 
                 cfg = load_config()
-                headless = getattr(cfg.tools.browser, "headless", True)
+                headless = getattr(cfg.tools.browser, "headless", False)
             except Exception:
-                headless = True
+                headless = False
 
         if timeout_ms is None:
             try:
@@ -271,10 +271,19 @@ class _BrowserSession:
             if mute_audio:
                 launch_args.append("--mute-audio")
 
-            self._browser = self._playwright.chromium.launch(
-                headless=headless,
-                args=launch_args,
-            )
+            try:
+                self._browser = self._playwright.chromium.launch(
+                    headless=headless,
+                    args=launch_args,
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                if "Executable doesn't exist" in err_msg or "Please run the following command to download new browsers" in err_msg:
+                    raise RuntimeError(
+                        "Playwright browser binary is not installed on this system. "
+                        "Please run 'uv run playwright install chromium' to download the required browser binary."
+                    ) from exc
+                raise
 
         if self._context is None:
             try:
@@ -736,7 +745,7 @@ class BrowserOpenTool(BaseTool):
                 "properties": {
                     "headless": {
                         "type": "boolean",
-                        "description": "Run in headless mode. Default: true.",
+                        "description": "Run in headless mode. Default: false (visible browser for interactive use).",
                     },
                     "url": {
                         "type": "string",
@@ -749,7 +758,7 @@ class BrowserOpenTool(BaseTool):
         )
 
     def execute(self, **params: Any) -> ToolResult:
-        headless = params.get("headless", True)
+        headless = params.get("headless", False)
         url = params.get("url")
 
         if url:

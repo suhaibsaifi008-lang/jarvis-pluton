@@ -176,7 +176,8 @@ def terminate_process(pid: int | None, *, grace_seconds: float = 3.0) -> None:
         )
     else:
         try:
-            os.kill(pid, signal.SIGKILL)
+            sigkill = getattr(signal, "SIGKILL", 9)
+            os.kill(pid, sigkill)
         except OSError:
             pass
 

@@ -149,9 +149,10 @@ class TestTerminateProcess:
             patch("openjarvis.core.utils.os.kill") as os_kill,
         ):
             terminate_process(1234, grace_seconds=0)
+        sigkill = getattr(signal, "SIGKILL", 9)
         assert os_kill.call_args_list == [
             call(1234, signal.SIGTERM),
-            call(1234, signal.SIGKILL),
+            call(1234, sigkill),
         ]
 
     def test_windows_graceful_taskkill(self) -> None:

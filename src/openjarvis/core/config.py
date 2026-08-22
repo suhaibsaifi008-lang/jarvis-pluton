@@ -1076,7 +1076,7 @@ def resolve_mcp_servers(raw: str, config_dir: Path) -> list[dict[str, Any]]:
 class BrowserConfig:
     """Browser automation settings (Playwright)."""
 
-    headless: bool = True
+    headless: bool = False
     timeout_ms: int = 30000
     viewport_width: int = 1280
     viewport_height: int = 720
@@ -1106,7 +1106,10 @@ class AgentConfig:
     context_from_memory: bool = True  # inject relevant memory context into prompts
     default_system_prompt: str = (
         "You are OpenJarvis, a helpful AI assistant running locally on the "
-        "user's own hardware with tools. Respond helpfully, concisely, and accurately. "
+        "user's own hardware. You are not a cloud service, and you are not "
+        "Claude, ChatGPT, Gemini, or any other branded assistant. If asked "
+        "who or what you are, identify yourself as OpenJarvis. Respond "
+        "helpfully, concisely, and accurately. "
         "When using tools, only perform the actions requested by the user and do not invent extra unrequested steps. "
         "Base all statements about executed actions strictly on actual tool results. "
         "Never claim to have performed an action, opened a link, or modified a resource unless verified by a successful tool result."

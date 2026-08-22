@@ -97,31 +97,25 @@ class OrchestratorAgent(ToolUsingAgent):
             det_cmd = match_deterministic_command(input)
             if det_cmd:
                 tool_name, tool_args = det_cmd
-                tool_call = ToolCall(id="det_call_1", name=tool_name, arguments=json.dumps(tool_args))
-                denial = self._check_tool_allowed(tool_call)
-                if denial is not None:
-                    tool_res = denial
-                else:
-                    if tool_name in self._executor._tools:
-                        tool_res = self._executor.execute(tool_call)
-                    else:
-                        from openjarvis.core.registry import ToolRegistry
+                from openjarvis.core.registry import ToolRegistry
 
-                        if ToolRegistry.contains(tool_name):
+                if tool_name in self._executor._tools or ToolRegistry.contains(tool_name):
+                    tool_call = ToolCall(id="det_call_1", name=tool_name, arguments=json.dumps(tool_args))
+                    denial = self._check_tool_allowed(tool_call)
+                    if denial is not None:
+                        tool_res = denial
+                    else:
+                        if tool_name in self._executor._tools:
+                            tool_res = self._executor.execute(tool_call)
+                        else:
                             instantiated = ToolRegistry.create(tool_name)
                             self._executor._tools[tool_name] = instantiated
                             tool_res = self._executor.execute(tool_call)
-                        else:
-                            tool_res = ToolResult(
-                                tool_name=tool_name,
-                                content=f"Tool '{tool_name}' is not registered.",
-                                success=False,
-                            )
 
-                try:
-                    res_data = json.loads(tool_res.content) if isinstance(tool_res.content, str) else {}
-                except Exception:
-                    res_data = {}
+                    try:
+                        res_data = json.loads(tool_res.content) if isinstance(tool_res.content, str) else {}
+                    except Exception:
+                        res_data = {}
 
                 if tool_res.success:
                     if tool_name == "launch_application":
