@@ -243,3 +243,71 @@ class TestServerToolExecutionWiring:
         assert resp.status_code == 200
         data = resp.json()
         assert data["choices"][0]["message"]["content"] == "The capital of Japan is Tokyo."
+
+    def test_http_deterministic_resolution_truthfulness(self) -> None:
+        """Test that deterministic commands at HTTP endpoint execute truthfully without LLM hallucination."""
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.health.return_value = True
+        engine.list_models.return_value = ["auto"]
+        # LLM must NOT be called for deterministic commands
+        engine.generate.side_effect = AssertionError("Engine generate must not be called for deterministic commands")
+
+        cfg = JarvisConfig()
+        cfg.analytics.enabled = False
+        cfg.traces.enabled = False
+        app = create_app(engine, "auto", config=cfg)
+        client = TestClient(app)
+
+        # 1. Non-streaming copilot launch attempt
+        resp = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "open copilot"}],
+                "stream": False,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        content = data["choices"][0]["message"]["content"]
+        assert "allowed" not in content.lower()
+        assert "permitted" not in content.lower()
+        # Truthful result: either opened or could not be resolved / launched
+        assert "copilot" in content.lower()
+
+        # 2. Streaming copilot launch attempt
+        resp_stream = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "auto",
+                "messages": [{"role": "user", "content": "open copilot"}],
+                "stream": True,
+            },
+        )
+        assert resp_stream.status_code == 200
+        stream_text = resp_stream.text
+        assert "[DONE]" in stream_text
+        assert "allowed" not in stream_text.lower()
+
+    def test_http_diagnostics_endpoint(self) -> None:
+        """Test GET /api/system/diagnostics returns package and runtime information."""
+        engine = MagicMock()
+        engine.engine_id = "mock"
+        engine.health.return_value = True
+        engine.list_models.return_value = ["auto"]
+
+        cfg = JarvisConfig()
+        cfg.analytics.enabled = False
+        cfg.traces.enabled = False
+        app = create_app(engine, "auto", config=cfg)
+        client = TestClient(app)
+
+        resp = client.get("/api/system/diagnostics")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["package_name"] == "openjarvis"
+        assert "python_executable" in data
+        assert "package_path" in data
+        assert "git_revision" in data
+

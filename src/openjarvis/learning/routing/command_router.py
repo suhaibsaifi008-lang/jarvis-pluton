@@ -73,13 +73,16 @@ def match_deterministic_command(user_text: str) -> Optional[Tuple[str, Dict[str,
         target = default_url_match.group(1)
         return "open_url", {"url": target, "browser": "default"}
 
-    # 5. Generic application launches (Paint, File Explorer, Calculator, Notepad, Copilot, Spotify, Discord, etc.)
+    # 5. Generic application launches (Paint, File Explorer, Calculator, Notepad, Copilot, Spotify, Discord, Minecraft, etc.)
     app_launch_match = re.fullmatch(
         r"(?:open|launch|start)\s+(?:the\s+)?([a-zA-Z0-9\s._-]+)",
         text,
     )
     if app_launch_match:
         app_name = app_launch_match.group(1).strip()
+        # Reject compound multi-step commands (e.g. "open calculator and calculate 5 multiplied by 6")
+        if re.search(r"\b(and|then|after\s+that|also|with|to)\b", app_name):
+            return None
         # Ensure it's not a URL or search query with spaces like "open https://..."
         if not app_name.startswith(("http://", "https://", "www.")) and "." not in app_name:
             return "launch_application", {"application": app_name}

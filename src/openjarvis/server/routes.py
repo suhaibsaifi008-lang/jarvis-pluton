@@ -232,6 +232,129 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
                 exc_info=True,
             )
 
+    # Check deterministic high-confidence system commands at HTTP runtime entry point
+    if not request_body.tools and query_text_for_complexity:
+        try:
+            from openjarvis.learning.routing.command_router import match_deterministic_command
+
+            det_cmd = match_deterministic_command(query_text_for_complexity)
+            if det_cmd:
+                tool_name, tool_args = det_cmd
+                import openjarvis.tools  # noqa: F401
+                from openjarvis.core.registry import ToolRegistry
+                from openjarvis.core.types import ToolCall
+                import json as _json
+
+                tool_inst = None
+                if tool_name == "launch_application":
+                    from openjarvis.tools.app_launcher import LaunchApplicationTool
+
+                    tool_inst = LaunchApplicationTool()
+                elif tool_name == "open_url":
+                    from openjarvis.tools.app_launcher import OpenUrlTool
+
+                    tool_inst = OpenUrlTool()
+                elif agent is not None and getattr(agent, "_executor", None) and tool_name in getattr(agent._executor, "_tools", {}):
+                    tool_inst = agent._executor._tools[tool_name]
+                elif ToolRegistry.contains(tool_name):
+                    tool_inst = ToolRegistry.create(tool_name)
+
+                if tool_inst is not None:
+                    tool_call = ToolCall(id="det_call_1", name=tool_name, arguments=_json.dumps(tool_args))
+                    denial = None
+                    if agent is not None and hasattr(agent, "_check_tool_allowed"):
+                        denial = agent._check_tool_allowed(tool_call)
+
+                    if denial is not None:
+                        tool_res = denial
+                    else:
+                        if agent is not None and getattr(agent, "_executor", None) and tool_name in agent._executor._tools:
+                            tool_res = agent._executor.execute(tool_call)
+                        else:
+                            tool_res = tool_inst.execute(**tool_args)
+
+                    try:
+                        res_data = _json.loads(tool_res.content) if isinstance(tool_res.content, str) else {}
+                    except Exception:
+                        res_data = {}
+
+                    if tool_res.success:
+                        if tool_name == "launch_application":
+                            target = res_data.get("target") or tool_args.get("application", "Application")
+                            final_msg = f"I've opened {target} for you."
+                        elif tool_name == "open_url":
+                            browser_name = res_data.get("browser", "your browser")
+                            url = res_data.get("url", tool_args.get("url", ""))
+                            if browser_name == "default":
+                                final_msg = f"Opened {url} in your default browser."
+                            else:
+                                final_msg = f"Opened {url} in {browser_name}."
+                        else:
+                            final_msg = "Action completed successfully."
+                    else:
+                        err = res_data.get("error") or tool_res.content
+                        final_msg = f"Failed to execute {tool_name}: {err}"
+
+                    usage = UsageInfo(
+                        prompt_tokens=0,
+                        completion_tokens=max(1, len(final_msg) // 4),
+                        total_tokens=max(1, len(final_msg) // 4),
+                    )
+
+                    if request_body.stream:
+                        chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+
+                        async def generate_det_stream():
+                            first_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[StreamChoice(delta=DeltaMessage(role="assistant"))],
+                            )
+                            yield f"data: {first_chunk.model_dump_json()}\n\n"
+                            content_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[StreamChoice(delta=DeltaMessage(content=final_msg))],
+                            )
+                            yield f"data: {content_chunk.model_dump_json()}\n\n"
+                            finish_chunk = ChatCompletionChunk(
+                                id=chunk_id,
+                                model=model,
+                                choices=[StreamChoice(delta=DeltaMessage(), finish_reason="stop")],
+                            )
+                            finish_data = _json.loads(finish_chunk.model_dump_json())
+                            finish_data["usage"] = usage.model_dump()
+                            if complexity_info is not None:
+                                finish_data["complexity"] = complexity_info.model_dump()
+                            yield f"data: {_json.dumps(finish_data)}\n\n"
+                            yield "data: [DONE]\n\n"
+
+                        return StreamingResponse(
+                            generate_det_stream(),
+                            media_type="text/event-stream",
+                            headers={
+                                "Cache-Control": "no-cache",
+                                "Connection": "keep-alive",
+                                "X-Accel-Buffering": "no",
+                            },
+                        )
+
+                    return ChatCompletionResponse(
+                        model=model,
+                        choices=[
+                            Choice(
+                                message=ChoiceMessage(role="assistant", content=final_msg),
+                                finish_reason="stop",
+                            )
+                        ],
+                        usage=usage,
+                        complexity=complexity_info,
+                    )
+        except Exception:
+            logging.getLogger("openjarvis.server").exception(
+                "Deterministic command routing failed at server endpoint"
+            )
+
     if request_body.stream:
         # When the client passes `tools`, stream the model's raw
         # OpenAI-compat function-calling decision directly from the engine
@@ -1424,4 +1547,44 @@ async def security_scan():
     }
 
 
+# ---------------------------------------------------------------------------
+# Runtime System Diagnostics endpoint
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/system/diagnostics")
+@router.get("/api/diagnostics")
+async def system_diagnostics():
+    """Return runtime diagnostic information about loaded OpenJarvis source revision."""
+    import os
+    import sys
+    import subprocess
+    import openjarvis
+
+    git_rev = "unknown"
+    try:
+        res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=os.path.dirname(openjarvis.__file__),
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if res.returncode == 0:
+            git_rev = res.stdout.strip()
+    except Exception:
+        pass
+
+    return {
+        "package_name": "openjarvis",
+        "version": getattr(openjarvis, "__version__", "unknown"),
+        "package_path": os.path.dirname(openjarvis.__file__),
+        "python_executable": sys.executable,
+        "python_version": sys.version,
+        "git_revision": git_rev,
+        "sys_path": sys.path,
+    }
+
+
 __all__ = ["router"]
+

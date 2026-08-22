@@ -234,6 +234,14 @@ def test_command_routing_matrix():
     assert match_deterministic_command("open spotify") == ("launch_application", {"application": "spotify"})
     assert match_deterministic_command("open copilot") == ("launch_application", {"application": "copilot"})
     assert match_deterministic_command("open discord") == ("launch_application", {"application": "discord"})
+    assert match_deterministic_command("open minecraft") == ("launch_application", {"application": "minecraft"})
+    assert match_deterministic_command("open chrome") == ("open_url", {"url": "https://www.google.com/", "browser": "chrome"})
+    assert match_deterministic_command("open brave") == ("open_url", {"url": "https://www.google.com/", "browser": "brave"})
     assert match_deterministic_command("open youtube in brave") == ("open_url", {"url": "youtube", "browser": "brave"})
     assert match_deterministic_command("open youtube in youtube") == ("open_url", {"url": "youtube", "browser": "default"})
     assert match_deterministic_command("open youtube") == ("open_url", {"url": "youtube", "browser": "default"})
+    # Compound instructions must not be hijacked as single app launches
+    assert match_deterministic_command("open calculator and calculate 5 multiplied by 6") is None
+    assert match_deterministic_command("calculate 5 multiplied by 6") is None
+    assert match_deterministic_command("what is 5 * 6") is None
+
