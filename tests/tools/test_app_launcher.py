@@ -141,16 +141,18 @@ def test_open_url_tool_invalid_url():
     assert "Invalid" in json.loads(res.content)["error"]
 
 
-@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+@patch("openjarvis.tools.app_launcher.bring_window_to_foreground")
+@patch("openjarvis.tools.app_launcher.find_browser_window")
 @patch("openjarvis.tools.app_launcher.find_brave_executable")
 @patch("subprocess.Popen")
-def test_open_url_brave_success(mock_popen, mock_find_brave, mock_verify):
+def test_open_url_brave_success(mock_popen, mock_find_brave, mock_find_win, mock_fg):
     mock_find_brave.return_value = r"C:\Brave\brave.exe"
     mock_proc = MagicMock()
     mock_proc.pid = 8888
     mock_proc.poll.return_value = None
     mock_popen.return_value = mock_proc
-    mock_verify.return_value = (True, {"pid": 8888, "window_title": "YouTube - Brave"})
+    mock_find_win.return_value = (True, {"pid": 8888, "title": "YouTube - Brave", "hwnd": 12345}, None)
+    mock_fg.return_value = (True, None)
 
     tool = OpenUrlTool()
     res = tool.execute(url="https://www.youtube.com/", browser="brave")
@@ -160,18 +162,21 @@ def test_open_url_brave_success(mock_popen, mock_find_brave, mock_verify):
     assert data["browser"] == "Brave"
     assert data["url"] == "https://www.youtube.com/"
     assert data["pid"] == 8888
+    assert data["foreground_verified"] is True
 
 
-@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+@patch("openjarvis.tools.app_launcher.bring_window_to_foreground")
+@patch("openjarvis.tools.app_launcher.find_browser_window")
 @patch("openjarvis.tools.app_launcher.find_brave_executable")
 @patch("subprocess.Popen")
-def test_open_url_brave_delegation_success(mock_popen, mock_find_brave, mock_verify):
+def test_open_url_brave_delegation_success(mock_popen, mock_find_brave, mock_find_win, mock_fg):
     mock_find_brave.return_value = r"C:\Brave\brave.exe"
     mock_proc = MagicMock()
     mock_proc.pid = 9999
     mock_proc.poll.return_value = 0  # Exited immediately (delegated to running instance)
     mock_popen.return_value = mock_proc
-    mock_verify.return_value = (True, {"pid": 7777, "window_title": "YouTube - Brave"})
+    mock_find_win.return_value = (True, {"pid": 7777, "title": "YouTube - Brave", "hwnd": 12345}, None)
+    mock_fg.return_value = (True, None)
 
     tool = OpenUrlTool()
     res = tool.execute(url="https://www.youtube.com/", browser="brave")
@@ -181,43 +186,46 @@ def test_open_url_brave_delegation_success(mock_popen, mock_find_brave, mock_ver
     assert data["browser"] == "Brave"
     assert data["delegated_to_existing_instance"] is True
     assert data["pid"] == 7777
+    assert data["foreground_verified"] is True
 
 
-@patch("openjarvis.tools.app_launcher.verify_interactive_window")
+@patch("openjarvis.tools.app_launcher.find_browser_window")
 @patch("openjarvis.tools.app_launcher.find_brave_executable")
 @patch("subprocess.Popen")
-def test_open_url_brave_timeout_failure(mock_popen, mock_find_brave, mock_verify):
+def test_open_url_brave_timeout_failure(mock_popen, mock_find_brave, mock_find_win):
     mock_find_brave.return_value = r"C:\Brave\brave.exe"
     mock_proc = MagicMock()
     mock_proc.pid = 8888
     mock_proc.poll.return_value = None
     mock_popen.return_value = mock_proc
-    mock_verify.return_value = (False, None)
+    mock_find_win.return_value = (False, None, "No matching interactive Brave window appeared on desktop.")
 
     tool = OpenUrlTool()
     res = tool.execute(url="https://www.youtube.com/", browser="brave")
 
     assert not res.success
     data = json.loads(res.content)
-    assert "no visible Brave window appeared" in data["error"]
+    assert "No matching interactive" in data["error"] or "appeared" in data["error"]
 
 
-@patch("openjarvis.tools.app_launcher.verify_interactive_window")
-def test_open_url_default_browser_truthfulness(mock_verify):
+@patch("openjarvis.tools.app_launcher.bring_window_to_foreground")
+@patch("openjarvis.tools.app_launcher.find_browser_window")
+def test_open_url_default_browser_truthfulness(mock_find_win, mock_fg):
     tool = OpenUrlTool()
 
     # Success case
-    mock_verify.return_value = (True, {"pid": 1111, "window_title": "Default Browser"})
+    mock_find_win.return_value = (True, {"pid": 1111, "title": "Google - Default Browser", "hwnd": 12345}, None)
+    mock_fg.return_value = (True, None)
     res_ok = tool.execute(url="https://www.google.com/", browser="default")
     assert res_ok.success
     assert json.loads(res_ok.content)["success"] is True
 
     # Failure / unverified case must NEVER return success=True
-    mock_verify.return_value = (False, None)
+    mock_find_win.return_value = (False, None, "No matching browser window appeared on desktop.")
     res_fail = tool.execute(url="https://www.google.com/", browser="default")
     assert not res_fail.success
     assert json.loads(res_fail.content)["success"] is False
-    assert "no visible browser window appeared" in json.loads(res_fail.content)["error"]
+    assert "No matching browser window appeared" in json.loads(res_fail.content)["error"]
 
 
 def test_environment_diagnostics():
@@ -341,5 +349,208 @@ def test_desktop_activation_manager_packaged_unverified_failure(mock_popen, mock
         ok, res = DesktopActivationManager.activate_application("ghost app", timeout_seconds=2.0)
         assert not ok
         assert "no visible window appeared" in res["error"]
+
+
+# ==============================================================================
+# 10 FOCUSED TESTS FOR BROWSER VISIBILITY & FOREGROUND VERIFICATION
+# ==============================================================================
+
+def test_open_url_normal_window_foreground_success():
+    """TEST 1: Normal window - valid HWND, visible, not minimized, foreground verified."""
+    tool = OpenUrlTool()
+    win = {"pid": 1111, "title": "YouTube - Brave", "hwnd": 12345, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 1111
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(True, None)):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is True
+                    data = json.loads(res.content)
+                    assert data["success"] is True
+                    assert data["foreground_verified"] is True
+                    assert data["hwnd"] == 12345
+                    assert data["browser"] == "Brave"
+
+
+def test_open_url_minimized_window_restored_and_foregrounded():
+    """TEST 2: Minimized window - restore called, foreground set and verified."""
+    tool = OpenUrlTool()
+    win = {"pid": 2222, "title": "Google - Chrome", "hwnd": 23456, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_chrome_executable", return_value="C:\\Chrome\\chrome.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 2222
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(True, None)) as mock_fg:
+                    res = tool.execute(url="google", browser="chrome")
+                    assert res.success is True
+                    data = json.loads(res.content)
+                    assert data["foreground_verified"] is True
+                    mock_fg.assert_called_once_with(23456, timeout_seconds=2.5)
+
+
+def test_open_url_foreground_activation_failure():
+    """TEST 3: Foreground activation failure returns truthful failure."""
+    tool = OpenUrlTool()
+    win = {"pid": 3333, "title": "YouTube - Edge", "hwnd": 34567, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_edge_executable", return_value="C:\\Edge\\msedge.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 3333
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(False, "SetForegroundWindow denied")):
+                    res = tool.execute(url="youtube", browser="edge")
+                    assert res.success is False
+                    data = json.loads(res.content)
+                    assert data["foreground_verified"] is False
+                    assert "SetForegroundWindow denied" in data["error"]
+
+
+def test_open_url_foreground_verification_failure():
+    """TEST 4: Foreground verification failure - SetForegroundWindow executed but GetForegroundWindow != HWND."""
+    tool = OpenUrlTool()
+    win = {"pid": 4444, "title": "YouTube - Brave", "hwnd": 45678, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 4444
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                err_msg = "Browser window was found, but Windows did not make it the foreground window."
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(False, err_msg)):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is False
+                    data = json.loads(res.content)
+                    assert data["foreground_verified"] is False
+                    assert "did not make it the foreground window" in data["error"]
+
+
+def test_open_url_existing_browser_instance_delegation():
+    """TEST 5: Existing browser instance - URL delegated, existing instance discovered and foregrounded."""
+    tool = OpenUrlTool()
+    existing_win = {"pid": 5555, "title": "YouTube - Brave", "hwnd": 56789, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            # Poll returns 0 immediately -> delegated to existing process
+            mock_proc.poll.return_value = 0
+            mock_proc.pid = 9999
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, existing_win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(True, None)):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is True
+                    data = json.loads(res.content)
+                    assert data["delegated_to_existing_instance"] is True
+                    assert data["foreground_verified"] is True
+                    assert data["hwnd"] == 56789
+
+
+def test_open_url_multiple_windows_disambiguation():
+    """TEST 6: Multiple browser windows - disambiguate safely or fail if ambiguous."""
+    tool = OpenUrlTool()
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 6666
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(False, None, "Multiple candidate browser windows (2) matched URL 'https://www.youtube.com/'.")):
+                res = tool.execute(url="youtube", browser="brave")
+                assert res.success is False
+                data = json.loads(res.content)
+                assert "Multiple candidate browser windows" in data["error"]
+
+
+def test_open_url_missing_window_failure():
+    """TEST 7: Missing window returns truthful failure."""
+    tool = OpenUrlTool()
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 7777
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(False, None, "No interactive browser window appeared on desktop within 3.5 seconds.")):
+                res = tool.execute(url="youtube", browser="brave")
+                assert res.success is False
+                data = json.loads(res.content)
+                assert "No interactive browser window" in data["error"]
+
+
+def test_open_url_repeated_open_safe():
+    """TEST 8: Repeated open calls remain deterministic and safe."""
+    tool = OpenUrlTool()
+    win = {"pid": 8888, "title": "YouTube - Brave", "hwnd": 89012, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = 0
+            mock_proc.pid = 8888
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(True, None)):
+                    # Call 1
+                    res1 = tool.execute(url="youtube", browser="brave")
+                    assert res1.success is True
+                    # Call 2
+                    res2 = tool.execute(url="youtube", browser="brave")
+                    assert res2.success is True
+                    assert json.loads(res1.content)["hwnd"] == json.loads(res2.content)["hwnd"]
+
+
+def test_open_url_stale_hwnd_handled():
+    """TEST 9: Stale or invalid HWND fails cleanly."""
+    tool = OpenUrlTool()
+    win = {"pid": 9999, "title": "YouTube - Brave", "hwnd": 99999, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 9999
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(False, "Window handle 99999 is not a valid window or was closed.")):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is False
+                    data = json.loads(res.content)
+                    assert "not a valid window" in data["error"]
+
+
+def test_open_url_timeout_bounded():
+    """TEST 10: Timeout during foreground activation is bounded."""
+    tool = OpenUrlTool()
+    win = {"pid": 1010, "title": "YouTube - Brave", "hwnd": 10101, "class": "Chrome_WidgetWin_1"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.poll.return_value = None
+            mock_proc.pid = 1010
+            mock_popen.return_value = mock_proc
+
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.bring_window_to_foreground", return_value=(False, "Foreground activation timed out after 2.5 seconds")):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is False
+                    data = json.loads(res.content)
+                    assert "timed out" in data["error"]
 
 

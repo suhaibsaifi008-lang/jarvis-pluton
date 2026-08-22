@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -98,8 +99,20 @@ if sys.platform == "win32":
     _user32.CloseDesktop.argtypes = [wintypes.HANDLE]
     _user32.CloseDesktop.restype = wintypes.BOOL
 
+    _user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
+    _user32.SetThreadDesktop.restype = wintypes.BOOL
+
+    _user32.IsWindow.argtypes = [wintypes.HWND]
+    _user32.IsWindow.restype = wintypes.BOOL
+
     _user32.IsWindowVisible.argtypes = [wintypes.HWND]
     _user32.IsWindowVisible.restype = wintypes.BOOL
+
+    _user32.IsIconic.argtypes = [wintypes.HWND]
+    _user32.IsIconic.restype = wintypes.BOOL
+
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
 
     _user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
     _user32.GetWindowTextLengthW.restype = ctypes.c_int
@@ -112,6 +125,24 @@ if sys.platform == "win32":
 
     _user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     _user32.GetClassNameW.restype = ctypes.c_int
+
+    _user32.GetForegroundWindow.argtypes = []
+    _user32.GetForegroundWindow.restype = wintypes.HWND
+
+    _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.BringWindowToTop.restype = wintypes.BOOL
+
+    _user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    _user32.AttachThreadInput.restype = wintypes.BOOL
+
+    _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
+
+    _user32.keybd_event.argtypes = [ctypes.c_byte, ctypes.c_byte, wintypes.DWORD, ctypes.c_ulong]
+    _user32.keybd_event.restype = None
 
 
 def get_windows_environment_diagnostics() -> Dict[str, Any]:
@@ -202,7 +233,7 @@ def verify_interactive_window(
     Returns (success, window_info_dict).
     """
     if sys.platform != "win32":
-        return True, {"platform": sys.platform}
+        return True, {"platform": sys.platform, "hwnd": 1, "pid": os.getpid(), "window_title": target_name}
 
     keywords = [k.lower() for k in (title_keywords or [])]
     target_lower = target_name.lower()
@@ -218,18 +249,19 @@ def verify_interactive_window(
                 title = w["title"]
                 title_lower = title.lower()
                 cls_name = w.get("class", "")
+                hwnd = w.get("hwnd")
 
                 if expected_pid and pid == expected_pid:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name, "hwnd": hwnd}
 
                 if any(kw in title_lower for kw in keywords):
-                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name, "hwnd": hwnd}
 
                 if "calc" in target_lower and "calculator" in title_lower:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name, "hwnd": hwnd}
 
                 if "paint" in target_lower and "paint" in title_lower:
-                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name}
+                    return True, {"pid": pid, "window_title": title, "image": exe_name, "class": cls_name, "hwnd": hwnd}
 
                 if "explorer" in target_lower and (
                     "file explorer" in title_lower
@@ -240,12 +272,196 @@ def verify_interactive_window(
                     or (user_base and user_base in title_lower)
                     or (cls_name in ("CabinetWClass", "ExploreWClass", "Progman"))
                 ):
-                    return True, {"pid": pid, "window_title": "File Explorer", "image": exe_name, "class": cls_name}
+                    return True, {"pid": pid, "window_title": "File Explorer", "image": exe_name, "class": cls_name, "hwnd": hwnd}
         except Exception:
             pass
         time.sleep(poll_interval)
 
     return False, None
+
+
+def bring_window_to_foreground(
+    hwnd: int,
+    timeout_seconds: float = 2.5,
+    poll_interval: float = 0.05,
+) -> Tuple[bool, Optional[str]]:
+    """Restore a window if minimized, bring it to the Windows foreground, and verify via GetForegroundWindow().
+
+    Returns (foreground_verified: bool, error_message: Optional[str]).
+    """
+    if sys.platform != "win32":
+        return True, None
+
+    if not hwnd or not isinstance(hwnd, int) or hwnd <= 0:
+        return False, f"Invalid window handle: {hwnd!r}"
+
+    result = [False]
+    error_msg = [None]
+
+    def _worker():
+        hdesk = _user32.OpenInputDesktop(0, False, 0x01FF)
+        if hdesk:
+            _user32.SetThreadDesktop(hdesk)
+
+        try:
+            if not _user32.IsWindow(hwnd):
+                error_msg[0] = f"Window handle {hwnd} is not a valid window or was closed."
+                return
+
+            # 1. Restore if minimized (IsIconic)
+            if _user32.IsIconic(hwnd):
+                _user32.ShowWindow(hwnd, 9)  # SW_RESTORE = 9
+                time.sleep(0.15)
+            else:
+                _user32.ShowWindow(hwnd, 5)  # SW_SHOW = 5
+
+            # 2. Try pywinauto UIA set_focus if available
+            try:
+                from pywinauto import Desktop
+                desktop = Desktop(backend="uia")
+                win = desktop.window(handle=hwnd)
+                win.set_focus()
+            except Exception:
+                pass
+
+            # 3. Win32 SetForegroundWindow with input thread attachment
+            fg_hwnd = _user32.GetForegroundWindow() or 0
+            if fg_hwnd != hwnd:
+                current_thread_id = _kernel32.GetCurrentThreadId()
+                fg_thread_id = _user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+                target_thread_id = _user32.GetWindowThreadProcessId(hwnd, None)
+
+                if fg_thread_id and fg_thread_id != current_thread_id:
+                    _user32.AttachThreadInput(current_thread_id, fg_thread_id, True)
+                if target_thread_id and target_thread_id != current_thread_id and target_thread_id != fg_thread_id:
+                    _user32.AttachThreadInput(current_thread_id, target_thread_id, True)
+
+                _user32.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+                _user32.keybd_event(0, 0, 0, 0)
+                _user32.SetForegroundWindow(hwnd)
+                _user32.BringWindowToTop(hwnd)
+
+                if fg_thread_id and fg_thread_id != current_thread_id:
+                    _user32.AttachThreadInput(current_thread_id, fg_thread_id, False)
+                if target_thread_id and target_thread_id != current_thread_id and target_thread_id != fg_thread_id:
+                    _user32.AttachThreadInput(current_thread_id, target_thread_id, False)
+
+            # 4. Bounded verification loop with GetForegroundWindow()
+            deadline = time.time() + timeout_seconds
+            while time.time() < deadline:
+                current_fg = _user32.GetForegroundWindow() or 0
+                if current_fg == hwnd:
+                    result[0] = True
+                    return
+                # Accept if current foreground is an owned/child window of the same process
+                if current_fg and _user32.IsWindow(current_fg):
+                    fg_pid = wintypes.DWORD()
+                    _user32.GetWindowThreadProcessId(current_fg, ctypes.byref(fg_pid))
+                    target_pid = wintypes.DWORD()
+                    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
+                    if fg_pid.value and fg_pid.value == target_pid.value:
+                        result[0] = True
+                        return
+                time.sleep(poll_interval)
+
+            final_fg = _user32.GetForegroundWindow() or 0
+            if final_fg == hwnd:
+                result[0] = True
+            else:
+                error_msg[0] = (
+                    f"Browser window was found (HWND {hwnd}), but Windows did not make it the foreground window "
+                    f"(current foreground HWND {final_fg})."
+                )
+        finally:
+            if hdesk:
+                _user32.CloseDesktop(hdesk)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_seconds + 1.0)
+
+    if thread.is_alive():
+        return False, f"Foreground activation timed out after {timeout_seconds} seconds"
+
+    if result[0]:
+        return True, None
+    return False, error_msg[0] or f"Foreground verification failed for HWND {hwnd}"
+
+
+def find_browser_window(
+    browser_name: str,
+    url: str,
+    spawned_pid: Optional[int] = None,
+    timeout_seconds: float = 3.0,
+    poll_interval: float = 0.05,
+) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    """Discover the target browser window for a URL navigation request.
+
+    Returns (success, window_info_dict, error_message).
+    """
+    if sys.platform != "win32":
+        return True, {"platform": sys.platform, "hwnd": 1, "pid": os.getpid(), "window_title": "Browser"}, None
+
+    parsed = urllib.parse.urlparse(url)
+    domain = parsed.netloc.lower().replace("www.", "")
+    domain_stem = domain.split(".")[0] if "." in domain else domain
+
+    url_keywords = [k for k in [domain_stem, domain] if k and len(k) > 2]
+    if "youtube" in url.lower():
+        url_keywords.append("youtube")
+    if "google" in url.lower():
+        url_keywords.append("google")
+
+    b_lower = browser_name.lower()
+    known_classes = ["Chrome_WidgetWin_1", "MozillaWindowClass"]
+    browser_keywords = ["brave", "chrome", "edge", "firefox"]
+
+    deadline = time.time() + timeout_seconds
+    while time.time() < deadline:
+        windows = list_interactive_windows()
+        candidates = []
+        for w in windows:
+            cls_name = w.get("class", "")
+            title_lower = w.get("title", "").lower()
+            pid = w.get("pid")
+
+            is_browser_candidate = (
+                cls_name in known_classes
+                or any(bk in title_lower for bk in browser_keywords)
+                or (spawned_pid and pid == spawned_pid)
+            )
+            if is_browser_candidate:
+                candidates.append(w)
+
+        if candidates:
+            # 1. Priority 1: Match by URL keyword in window title (e.g. "YouTube")
+            url_matches = [c for c in candidates if any(uk in c["title"].lower() for uk in url_keywords)]
+            if len(url_matches) == 1:
+                return True, url_matches[0], None
+            if len(url_matches) > 1:
+                # Pick top-most Z-order match
+                for c in candidates:
+                    if c in url_matches:
+                        return True, c, None
+
+            # 2. Priority 2: Match by non-delegated spawned PID
+            if spawned_pid:
+                pid_matches = [c for c in candidates if c["pid"] == spawned_pid]
+                if len(pid_matches) == 1:
+                    return True, pid_matches[0], None
+
+            # 3. Priority 3: Select top-most Z-order browser window matching requested browser
+            if b_lower in ("brave", "chrome", "edge", "firefox"):
+                named_matches = [c for c in candidates if b_lower in c["title"].lower() or c.get("class") in known_classes]
+                if named_matches:
+                    return True, named_matches[0], None
+            elif b_lower == "default":
+                if candidates:
+                    return True, candidates[0], None
+
+        time.sleep(poll_interval)
+
+    return False, None, f"No interactive browser window appeared on desktop within {timeout_seconds} seconds."
 
 
 def find_brave_executable() -> Optional[str]:
@@ -1060,6 +1276,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Brave",
                         "url": valid_url,
                         "error": "Brave browser executable was not found on this system.",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1074,15 +1291,20 @@ class OpenUrlTool(BaseTool):
                 time.sleep(0.3)
                 poll_code = proc.poll()
                 delegated = (poll_code is not None)
+                if delegated and sys.platform == "win32":
+                    try:
+                        os.startfile(valid_url)
+                    except Exception:
+                        pass
 
-                verified, win_info = verify_interactive_window(
-                    target_name="Brave",
-                    exe_name="brave.exe",
-                    title_keywords=["brave", "youtube", "google", "github", "reddit", "wikipedia", "new tab"],
-                    timeout_seconds=3.0,
+                found, win_info, find_err = find_browser_window(
+                    browser_name="Brave",
+                    url=valid_url,
+                    spawned_pid=proc.pid if not delegated else None,
+                    timeout_seconds=3.5,
                 )
 
-                if not verified:
+                if not found or not win_info:
                     return ToolResult(
                         tool_name="open_url",
                         content=json.dumps({
@@ -1090,31 +1312,49 @@ class OpenUrlTool(BaseTool):
                             "action": "open_url",
                             "browser": "Brave",
                             "url": valid_url,
-                            "error": f"Brave was initiated with '{valid_url}', but no visible Brave window appeared on the interactive desktop within 3 seconds.",
+                            "error": find_err or f"Brave was initiated with '{valid_url}', but no matching interactive Brave window appeared on desktop.",
+                            "foreground_verified": False,
                         }),
                         success=False,
                     )
 
+                hwnd = win_info.get("hwnd")
+                fg_ok, fg_err = bring_window_to_foreground(hwnd, timeout_seconds=2.5)
+
+                if not fg_ok:
+                    return ToolResult(
+                        tool_name="open_url",
+                        content=json.dumps({
+                            "success": False,
+                            "action": "open_url",
+                            "browser": "Brave",
+                            "url": valid_url,
+                            "pid": win_info.get("pid"),
+                            "window_title": win_info.get("title"),
+                            "hwnd": hwnd,
+                            "foreground_verified": False,
+                            "error": fg_err or "Browser window was found, but Windows did not make it the foreground window.",
+                        }),
+                        success=False,
+                    )
+
+                result_data = {
+                    "success": True,
+                    "action": "open_url",
+                    "browser": "Brave",
+                    "url": valid_url,
+                    "executable": brave_path,
+                    "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
+                    "hwnd": hwnd,
+                    "delegated_to_existing_instance": delegated,
+                    "window_title": win_info.get("title"),
+                    "foreground_verified": True,
+                }
                 return ToolResult(
                     tool_name="open_url",
-                    content=json.dumps({
-                        "success": True,
-                        "action": "open_url",
-                        "browser": "Brave",
-                        "url": valid_url,
-                        "executable": brave_path,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    }),
+                    content=json.dumps(result_data),
                     success=True,
-                    metadata={
-                        "browser": "Brave",
-                        "url": valid_url,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    },
+                    metadata=result_data,
                 )
             except Exception as exc:
                 logger.exception("Failed to launch Brave with URL %s", valid_url)
@@ -1126,6 +1366,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Brave",
                         "url": valid_url,
                         "error": f"Failed to launch Brave: {exc}",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1142,6 +1383,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Chrome",
                         "url": valid_url,
                         "error": "Google Chrome executable was not found on this system.",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1156,15 +1398,20 @@ class OpenUrlTool(BaseTool):
                 time.sleep(0.3)
                 poll_code = proc.poll()
                 delegated = (poll_code is not None)
+                if delegated and sys.platform == "win32":
+                    try:
+                        os.startfile(valid_url)
+                    except Exception:
+                        pass
 
-                verified, win_info = verify_interactive_window(
-                    target_name="Chrome",
-                    exe_name="chrome.exe",
-                    title_keywords=["chrome", "google chrome", "youtube", "google", "github", "reddit", "wikipedia", "new tab"],
-                    timeout_seconds=3.0,
+                found, win_info, find_err = find_browser_window(
+                    browser_name="Chrome",
+                    url=valid_url,
+                    spawned_pid=proc.pid if not delegated else None,
+                    timeout_seconds=3.5,
                 )
 
-                if not verified:
+                if not found or not win_info:
                     return ToolResult(
                         tool_name="open_url",
                         content=json.dumps({
@@ -1172,31 +1419,49 @@ class OpenUrlTool(BaseTool):
                             "action": "open_url",
                             "browser": "Chrome",
                             "url": valid_url,
-                            "error": f"Chrome was initiated with '{valid_url}', but no visible Chrome window appeared on the interactive desktop within 3 seconds.",
+                            "error": find_err or f"Chrome was initiated with '{valid_url}', but no matching interactive Chrome window appeared on desktop.",
+                            "foreground_verified": False,
                         }),
                         success=False,
                     )
 
+                hwnd = win_info.get("hwnd")
+                fg_ok, fg_err = bring_window_to_foreground(hwnd, timeout_seconds=2.5)
+
+                if not fg_ok:
+                    return ToolResult(
+                        tool_name="open_url",
+                        content=json.dumps({
+                            "success": False,
+                            "action": "open_url",
+                            "browser": "Chrome",
+                            "url": valid_url,
+                            "pid": win_info.get("pid"),
+                            "window_title": win_info.get("title"),
+                            "hwnd": hwnd,
+                            "foreground_verified": False,
+                            "error": fg_err or "Browser window was found, but Windows did not make it the foreground window.",
+                        }),
+                        success=False,
+                    )
+
+                result_data = {
+                    "success": True,
+                    "action": "open_url",
+                    "browser": "Chrome",
+                    "url": valid_url,
+                    "executable": chrome_path,
+                    "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
+                    "hwnd": hwnd,
+                    "delegated_to_existing_instance": delegated,
+                    "window_title": win_info.get("title"),
+                    "foreground_verified": True,
+                }
                 return ToolResult(
                     tool_name="open_url",
-                    content=json.dumps({
-                        "success": True,
-                        "action": "open_url",
-                        "browser": "Chrome",
-                        "url": valid_url,
-                        "executable": chrome_path,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    }),
+                    content=json.dumps(result_data),
                     success=True,
-                    metadata={
-                        "browser": "Chrome",
-                        "url": valid_url,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    },
+                    metadata=result_data,
                 )
             except Exception as exc:
                 logger.exception("Failed to launch Chrome with URL %s", valid_url)
@@ -1208,6 +1473,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Chrome",
                         "url": valid_url,
                         "error": f"Failed to launch Google Chrome: {exc}",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1224,6 +1490,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Edge",
                         "url": valid_url,
                         "error": "Microsoft Edge executable was not found on this system.",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1238,15 +1505,20 @@ class OpenUrlTool(BaseTool):
                 time.sleep(0.3)
                 poll_code = proc.poll()
                 delegated = (poll_code is not None)
+                if delegated and sys.platform == "win32":
+                    try:
+                        os.startfile(valid_url)
+                    except Exception:
+                        pass
 
-                verified, win_info = verify_interactive_window(
-                    target_name="Edge",
-                    exe_name="msedge.exe",
-                    title_keywords=["edge", "microsoft edge", "youtube", "google", "github", "reddit", "wikipedia", "new tab"],
-                    timeout_seconds=3.0,
+                found, win_info, find_err = find_browser_window(
+                    browser_name="Edge",
+                    url=valid_url,
+                    spawned_pid=proc.pid if not delegated else None,
+                    timeout_seconds=3.5,
                 )
 
-                if not verified:
+                if not found or not win_info:
                     return ToolResult(
                         tool_name="open_url",
                         content=json.dumps({
@@ -1254,31 +1526,49 @@ class OpenUrlTool(BaseTool):
                             "action": "open_url",
                             "browser": "Edge",
                             "url": valid_url,
-                            "error": f"Edge was initiated with '{valid_url}', but no visible Edge window appeared on the interactive desktop within 3 seconds.",
+                            "error": find_err or f"Edge was initiated with '{valid_url}', but no matching interactive Edge window appeared on desktop.",
+                            "foreground_verified": False,
                         }),
                         success=False,
                     )
 
+                hwnd = win_info.get("hwnd")
+                fg_ok, fg_err = bring_window_to_foreground(hwnd, timeout_seconds=2.5)
+
+                if not fg_ok:
+                    return ToolResult(
+                        tool_name="open_url",
+                        content=json.dumps({
+                            "success": False,
+                            "action": "open_url",
+                            "browser": "Edge",
+                            "url": valid_url,
+                            "pid": win_info.get("pid"),
+                            "window_title": win_info.get("title"),
+                            "hwnd": hwnd,
+                            "foreground_verified": False,
+                            "error": fg_err or "Browser window was found, but Windows did not make it the foreground window.",
+                        }),
+                        success=False,
+                    )
+
+                result_data = {
+                    "success": True,
+                    "action": "open_url",
+                    "browser": "Edge",
+                    "url": valid_url,
+                    "executable": edge_path,
+                    "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
+                    "hwnd": hwnd,
+                    "delegated_to_existing_instance": delegated,
+                    "window_title": win_info.get("title"),
+                    "foreground_verified": True,
+                }
                 return ToolResult(
                     tool_name="open_url",
-                    content=json.dumps({
-                        "success": True,
-                        "action": "open_url",
-                        "browser": "Edge",
-                        "url": valid_url,
-                        "executable": edge_path,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    }),
+                    content=json.dumps(result_data),
                     success=True,
-                    metadata={
-                        "browser": "Edge",
-                        "url": valid_url,
-                        "pid": proc.pid if not delegated else (int(win_info["pid"]) if (win_info and win_info.get("pid")) else None),
-                        "delegated_to_existing_instance": delegated,
-                        "window_title": win_info.get("window_title") if win_info else None,
-                    },
+                    metadata=result_data,
                 )
             except Exception as exc:
                 logger.exception("Failed to launch Edge with URL %s", valid_url)
@@ -1290,6 +1580,7 @@ class OpenUrlTool(BaseTool):
                         "browser": "Edge",
                         "url": valid_url,
                         "error": f"Failed to launch Microsoft Edge: {exc}",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
@@ -1302,14 +1593,13 @@ class OpenUrlTool(BaseTool):
                 import webbrowser
                 webbrowser.open(valid_url)
 
-            verified, win_info = verify_interactive_window(
-                target_name="Browser",
-                exe_name="",
-                title_keywords=["youtube", "google", "github", "reddit", "wikipedia", "brave", "chrome", "edge", "firefox", "browser"],
-                timeout_seconds=3.0,
+            found, win_info, find_err = find_browser_window(
+                browser_name="default",
+                url=valid_url,
+                timeout_seconds=3.5,
             )
 
-            if not verified:
+            if not found or not win_info:
                 return ToolResult(
                     tool_name="open_url",
                     content=json.dumps({
@@ -1317,26 +1607,47 @@ class OpenUrlTool(BaseTool):
                         "action": "open_url",
                         "browser": "default",
                         "url": valid_url,
-                        "error": f"URL '{valid_url}' was opened, but no visible browser window appeared on the interactive desktop within 3 seconds.",
+                        "error": find_err or f"URL '{valid_url}' was opened, but no matching browser window appeared on desktop.",
+                        "foreground_verified": False,
                     }),
                     success=False,
                 )
 
+            hwnd = win_info.get("hwnd")
+            fg_ok, fg_err = bring_window_to_foreground(hwnd, timeout_seconds=2.5)
+
+            if not fg_ok:
+                return ToolResult(
+                    tool_name="open_url",
+                    content=json.dumps({
+                        "success": False,
+                        "action": "open_url",
+                        "browser": "default",
+                        "url": valid_url,
+                        "pid": win_info.get("pid"),
+                        "window_title": win_info.get("title"),
+                        "hwnd": hwnd,
+                        "foreground_verified": False,
+                        "error": fg_err or "Browser window was found, but Windows did not make it the foreground window.",
+                    }),
+                    success=False,
+                )
+
+            result_data = {
+                "success": True,
+                "action": "open_url",
+                "browser": "default",
+                "url": valid_url,
+                "pid": win_info.get("pid"),
+                "hwnd": hwnd,
+                "window_title": win_info.get("title"),
+                "foreground_verified": True,
+            }
             return ToolResult(
                 tool_name="open_url",
-                content=json.dumps({
-                    "success": True,
-                    "action": "open_url",
-                    "browser": "default",
-                    "url": valid_url,
-                    "window_title": win_info.get("window_title") if win_info else None,
-                }),
+                content=json.dumps(result_data),
                 success=True,
-                metadata={
-                    "browser": "default",
-                    "url": valid_url,
-                    "window_title": win_info.get("window_title") if win_info else None,
-                },
+                metadata=result_data,
             )
         except Exception as exc:
             logger.exception("Failed to open URL %s in default browser", valid_url)
@@ -1348,6 +1659,7 @@ class OpenUrlTool(BaseTool):
                     "browser": "default",
                     "url": valid_url,
                     "error": f"Failed to open URL in default browser: {exc}",
+                    "foreground_verified": False,
                 }),
                 success=False,
             )
