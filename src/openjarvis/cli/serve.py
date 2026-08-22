@@ -25,7 +25,17 @@ from openjarvis.intelligence import (
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TOOLS = frozenset({"think", "calculator", "web_search"})
+_DEFAULT_TOOLS = frozenset({
+    "think",
+    "calculator",
+    "web_search",
+    "open_url",
+    "launch_application",
+    "desktop_inspect",
+    "desktop_click",
+    "desktop_type",
+    "desktop_press",
+})
 
 
 def _resolve_allowed_tools(config: object) -> tuple[set[str], bool]:

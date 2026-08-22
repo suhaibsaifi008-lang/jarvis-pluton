@@ -203,6 +203,67 @@ TOOL_DESCRIPTIONS: Dict[str, dict] = {
             },
         ],
     },
+    # Desktop UI and browser automation tools
+    "open_url": {
+        "category": "desktop",
+        "description": (
+            "OPEN_URL - Open URL in desktop browser (Brave, Chrome, Edge)\n"
+            "  - BEST FOR: Navigating or opening URLs/new tabs in user's visible browser\n"
+            "  - STRENGTHS: Brings window to foreground, preserves existing session\n"
+            "  - USE WHEN: User asks to open a website or new tab in their browser\n"
+            "  - COST: Free\n"
+            "  - Input: url, browser ('brave', 'chrome', 'edge'), new_tab (bool)"
+        ),
+        "examples": [],
+    },
+    "desktop_inspect": {
+        "category": "desktop",
+        "description": (
+            "DESKTOP_INSPECT - Inspect accessible UI controls\n"
+            "  - BEST FOR: Discovering buttons, search inputs, tabs, and documents in apps and browsers\n"
+            "  - STRENGTHS: Returns exact control hierarchy, names, IDs, classes\n"
+            "  - USE WHEN: Need to identify controls to click or type into\n"
+            "  - COST: Free\n"
+            "  - Input: window_title, max_elements, control_type"
+        ),
+        "examples": [],
+    },
+    "desktop_type": {
+        "category": "desktop",
+        "description": (
+            "DESKTOP_TYPE - Type text into input fields\n"
+            "  - BEST FOR: Typing queries into search bars, address bars, form fields\n"
+            "  - STRENGTHS: Fast, verifies typed text\n"
+            "  - USE WHEN: Need to enter text into a desktop application or browser\n"
+            "  - COST: Free\n"
+            "  - Input: text, window_title, name, automation_id, control_type, class_name"
+        ),
+        "examples": [],
+    },
+    "desktop_press": {
+        "category": "desktop",
+        "description": (
+            "DESKTOP_PRESS - Send keystroke or shortcut\n"
+            "  - BEST FOR: Submitting searches (Enter), navigation (Tab, Escape), shortcuts\n"
+            "  - STRENGTHS: Reliable native keyboard input\n"
+            "  - USE WHEN: Need to submit form/search or trigger shortcut\n"
+            "  - COST: Free\n"
+            "  - Input: key, window_title"
+        ),
+        "examples": [],
+    },
+    "desktop_click": {
+        "category": "desktop",
+        "description": (
+            "DESKTOP_CLICK - Click UI control\n"
+            "  - BEST FOR: Clicking buttons, links, tabs in desktop applications\n"
+            "  - STRENGTHS: Accessibility-based invoking\n"
+            "  - USE WHEN: Need to click a button or link in desktop window\n"
+            "  - COST: Free\n"
+            "  - Input: name, automation_id, window_title, control_type"
+        ),
+        "examples": [],
+    },
 }
 
 
@@ -212,6 +273,8 @@ _CAT_LABELS: Dict[str, str] = {
     "utility": "UTILITY / CODING TASKS",
     "memory": "GENERAL Q&A / FACTUAL",
     "llm": "REASONING/LOGIC",
+    "desktop": "DESKTOP & BROWSER AUTOMATION",
+    "browser": "HEADLESS BROWSER TASKS",
 }
 
 

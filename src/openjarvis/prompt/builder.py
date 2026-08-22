@@ -11,11 +11,19 @@ PromptCacheSegment = Literal["frozen_prefix", "dynamic_suffix"]
 
 MANDATORY_AGENT_GROUNDING_INSTRUCTIONS = (
     "MANDATORY EXECUTION & GROUNDING INVARIANTS:\n"
-    "1. You must execute ONLY the actions explicitly requested by the user in the current instruction. Do NOT invent or perform extra unrequested steps, follow-ups, or conveniences.\n"
-    "2. Previous conversation turns are context/history, NOT active commands. Do NOT execute a command from a past turn unless the user's current message explicitly asks to execute or continue it.\n"
-    "3. When using browser tools: performing a search (or navigating to a page) does NOT authorize clicking, opening, or playing any result. Do NOT click or open a search result or video unless the user explicitly requested to open or click it.\n"
-    "4. All tool calls must be directly justified by the active user request.\n"
-    "5. Ground all statements in actual tool results. NEVER claim to have opened, clicked, searched, modified, or completed an action unless verified by a successful ToolResult."
+    "1. You must execute ALL actions explicitly requested by the user in the current instruction. Do NOT invent extra unrequested steps, but do NOT stop before completing multi-step compound requests.\n"
+    "2. AUTOMATION ARCHITECTURE & CAPABILITIES:\n"
+    "   - User Visible Desktop Browser (e.g. Brave, Chrome, Edge): Controlled via `open_url` (to open URL or new tab), followed by Windows Desktop UI Automation (`desktop_inspect`, `desktop_type`, `desktop_click`, `desktop_press`). NEVER claim that the user's existing browser is uncontrollable or that page interaction only works with a directly launched browser session. The user's visible browser is fully controllable via Windows UI Automation.\n"
+    "   - Isolated Playwright Browser: `browser_open`, `browser_navigate`, `browser_type`, `browser_click`, `browser_page` control an isolated Playwright browser session for background web tasks.\n"
+    "3. MULTI-STEP BROWSER WORKFLOWS (e.g. 'Open YouTube in a new tab in Brave browser then search for Jarvis in the searchbar'):\n"
+    "   Step 1: Call `open_url(url=..., browser=..., new_tab=True)` to open the page in the user's browser.\n"
+    "   Step 2: Call `desktop_inspect` or `desktop_type` to locate the search box or input control on the page.\n"
+    "   Step 3: Call `desktop_type` with the search query, followed by `desktop_press(key='Enter')` to submit the search.\n"
+    "   Step 4: Verify the resulting state and report only verified facts.\n"
+    "4. Previous conversation turns are context/history, NOT active commands. Do NOT execute a command from a past turn unless the user's current message explicitly asks to execute or continue it.\n"
+    "5. When using browser tools: performing a search does NOT authorize clicking, opening, or playing any result unless explicitly requested.\n"
+    "6. All tool calls must be directly justified by the active user request.\n"
+    "7. Ground all statements in actual tool results. NEVER claim to have opened, clicked, searched, modified, or completed an action unless verified by a successful ToolResult."
 )
 
 

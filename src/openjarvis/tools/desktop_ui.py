@@ -185,7 +185,8 @@ def _resolve_control_deterministically(
     2. exact name
     3. control_type + exact name
     4. class_name + exact name
-    5. bounded safe substring name/auto_id
+    5. bounded safe substring name/auto_id/class_name
+    6. semantic searchbox / edit match
 
     Returns (resolved_element, error_message, candidates_list).
     """
@@ -213,7 +214,7 @@ def _resolve_control_deterministically(
         if ctype_query:
             matches = [m for m in matches if m.element_info.control_type.lower() == ctype_query.lower()]
         if cls_query:
-            matches = [m for m in matches if m.class_name().lower() == cls_query.lower()]
+            matches = [m for m in matches if cls_query.lower() in m.class_name().lower()]
 
         if len(matches) == 1:
             return matches[0], None, []
@@ -221,8 +222,23 @@ def _resolve_control_deterministically(
             candidates = [_extract_element_dict(m) for m in matches]
             return None, f"Ambiguous target: multiple controls matched name='{name_query}'", candidates
 
-    # Step 3: Match by control_type alone if requested and unique
-    if ctype_query and not name_query and not aid_query:
+    # Step 3: Match by class_name alone if requested
+    if cls_query and not name_query and not aid_query:
+        matches = [d for d in descendants if cls_query.lower() in d.class_name().lower()]
+        if ctype_query:
+            matches = [m for m in matches if m.element_info.control_type.lower() == ctype_query.lower()]
+        if len(matches) == 1:
+            return matches[0], None, []
+        if len(matches) > 1:
+            # If multiple match, prefer interactive controls
+            interactive = [m for m in matches if m.element_info.control_type in ("Edit", "ComboBox", "Button")]
+            if len(interactive) == 1:
+                return interactive[0], None, []
+            candidates = [_extract_element_dict(m) for m in matches[:10]]
+            return None, f"Ambiguous target: multiple controls matched class_name='{cls_query}' ({len(matches)} found)", candidates
+
+    # Step 4: Match by control_type alone if requested and unique
+    if ctype_query and not name_query and not aid_query and not cls_query:
         matches = [d for d in descendants if d.element_info.control_type.lower() == ctype_query.lower()]
         if len(matches) == 1:
             return matches[0], None, []
@@ -230,12 +246,14 @@ def _resolve_control_deterministically(
             candidates = [_extract_element_dict(m) for m in matches[:10]]
             return None, f"Ambiguous target: multiple controls matched control_type='{ctype_query}' ({len(matches)} found)", candidates
 
-    # Step 4: Substring matching for name or automation_id
-    query = (name_query or aid_query).lower()
+    # Step 5: Substring matching for name, automation_id, or class_name
+    query = (name_query or aid_query or cls_query).lower()
     if query:
         matches = [
             d for d in descendants
-            if query in (d.window_text() or "").lower() or query in (d.automation_id() or "").lower()
+            if query in (d.window_text() or "").lower()
+            or query in (d.automation_id() or "").lower()
+            or query in (d.class_name() or "").lower()
         ]
         if ctype_query:
             matches = [m for m in matches if m.element_info.control_type.lower() == ctype_query.lower()]
@@ -243,10 +261,15 @@ def _resolve_control_deterministically(
         if len(matches) == 1:
             return matches[0], None, []
         if len(matches) > 1:
+            # If query is search/searchbox, prioritize input fields (ComboBox, Edit)
+            if query in ("search", "searchbar", "searchbox", "search field", "search input"):
+                inputs = [m for m in matches if m.element_info.control_type in ("Edit", "ComboBox")]
+                if len(inputs) == 1:
+                    return inputs[0], None, []
             candidates = [_extract_element_dict(m) for m in matches[:10]]
             return None, f"Ambiguous target: multiple controls matched substring query '{query}' ({len(matches)} found)", candidates
 
-    return None, f"No control found matching criteria (automation_id={aid_query!r}, name={name_query!r}, control_type={ctype_query!r})", []
+    return None, f"No control found matching criteria (automation_id={aid_query!r}, name={name_query!r}, control_type={ctype_query!r}, class_name={cls_query!r})", []
 
 
 # ==============================================================================
@@ -264,16 +287,16 @@ class DesktopInspectTool(BaseTool):
         return ToolSpec(
             name="desktop_inspect",
             description=(
-                "Inspect the accessible UI control tree of a target native Windows application. "
-                "Returns structured information including automation IDs, names, control types, "
-                "values, and states for controls in the window."
+                "Inspect the accessible UI control tree of a target native Windows application or visible desktop browser (e.g. Brave, Chrome, Notepad, Calculator). "
+                "Returns structured information including automation IDs, names, control types, values, classes, and states for controls in the window. "
+                "Use this to inspect visible controls and web page elements inside the user's browser before clicking or typing."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "window_title": {
                         "type": "string",
-                        "description": "Title or partial title of the target window (e.g. 'Calculator', 'Notepad'). If omitted, uses active foreground window.",
+                        "description": "Title or partial title of the target window (e.g. 'Calculator', 'Notepad', 'Brave'). If omitted, uses active foreground window.",
                     },
                     "handle": {
                         "type": "integer",
@@ -281,15 +304,15 @@ class DesktopInspectTool(BaseTool):
                     },
                     "max_depth": {
                         "type": "integer",
-                        "description": "Maximum tree depth to inspect (default: 3, max: 6).",
+                        "description": "Maximum tree depth to inspect (default: 10, max: 25).",
                     },
                     "max_elements": {
                         "type": "integer",
-                        "description": "Maximum number of control elements to return (default: 50, max: 100).",
+                        "description": "Maximum number of control elements to return (default: 60, max: 120).",
                     },
                     "control_type": {
                         "type": "string",
-                        "description": "Optional filter by control type (e.g. 'Button', 'Text', 'Edit', 'List').",
+                        "description": "Optional filter by control type (e.g. 'Button', 'Text', 'Edit', 'ComboBox', 'Document').",
                     },
                 },
             },
@@ -308,8 +331,8 @@ class DesktopInspectTool(BaseTool):
 
         window_title = str(params.get("window_title", "") or "").strip()
         handle = int(params.get("handle", 0) or 0)
-        max_depth = min(max(int(params.get("max_depth", 3) or 3), 1), 6)
-        max_elements = min(max(int(params.get("max_elements", 50) or 50), 1), 100)
+        max_depth = min(max(int(params.get("max_depth", 10) or 10), 1), 25)
+        max_elements = min(max(int(params.get("max_elements", 60) or 60), 1), 120)
         filter_type = str(params.get("control_type", "") or "").strip().lower()
 
         try:
@@ -328,15 +351,20 @@ class DesktopInspectTool(BaseTool):
                 win.set_focus()
 
                 elements: List[Dict[str, Any]] = []
-                descendants = win.descendants(depth=max_depth)
+                # If depth is deep (default), fetch all descendants to reach web document and input elements
+                if max_depth >= 6:
+                    descendants = win.descendants()
+                else:
+                    descendants = win.descendants(depth=max_depth)
+
                 for d in descendants:
                     if len(elements) >= max_elements:
                         break
                     ed = _extract_element_dict(d)
                     if filter_type and ed["control_type"].lower() != filter_type:
                         continue
-                    # Skip empty unnamed non-interactive containers
-                    if not ed["name"] and not ed["automation_id"] and ed["control_type"] in ("Pane", "Group", "Custom"):
+                    # Skip empty unnamed structural containers
+                    if not ed["name"] and not ed["automation_id"] and not ed.get("class_name") and ed["control_type"] in ("Pane", "Group", "Custom"):
                         continue
                     elements.append(ed)
 
@@ -377,15 +405,15 @@ class DesktopClickTool(BaseTool):
         return ToolSpec(
             name="desktop_click",
             description=(
-                "Click or invoke a UI control (button, menu item, tab, list item) inside a native Windows application. "
-                "Target controls semantically by automation_id, name, or control_type."
+                "Click or invoke a UI control (button, menu item, tab, link, or input element) inside a native Windows application or visible desktop browser (e.g. Brave). "
+                "Target controls semantically by automation_id, name, control_type, or class_name."
             ),
             parameters={
                 "type": "object",
                 "properties": {
                     "window_title": {
                         "type": "string",
-                        "description": "Title or partial title of the target window. If omitted, uses active window.",
+                        "description": "Title or partial title of the target window (e.g. 'Brave', 'Calculator'). If omitted, uses active window.",
                     },
                     "automation_id": {
                         "type": "string",
@@ -393,11 +421,15 @@ class DesktopClickTool(BaseTool):
                     },
                     "name": {
                         "type": "string",
-                        "description": "Accessible name or text of the control (e.g. 'Two', 'Equals', 'Close').",
+                        "description": "Accessible name or text of the control (e.g. 'Search', 'Two', 'Close').",
                     },
                     "control_type": {
                         "type": "string",
-                        "description": "Control type filter (e.g. 'Button', 'MenuItem', 'TabItem').",
+                        "description": "Control type filter (e.g. 'Button', 'MenuItem', 'TabItem', 'Hyperlink').",
+                    },
+                    "class_name": {
+                        "type": "string",
+                        "description": "Optional class name of the control.",
                     },
                     "double_click": {
                         "type": "boolean",
@@ -422,12 +454,13 @@ class DesktopClickTool(BaseTool):
         automation_id = str(params.get("automation_id", "") or "").strip()
         name = str(params.get("name", "") or "").strip()
         control_type = str(params.get("control_type", "") or "").strip()
+        class_name = str(params.get("class_name", "") or "").strip()
         double_click = bool(params.get("double_click", False))
 
-        if not automation_id and not name and not control_type:
+        if not automation_id and not name and not control_type and not class_name:
             return ToolResult(
                 tool_name="desktop_click",
-                content=json.dumps({"error": "Must specify at least one of automation_id, name, or control_type"}),
+                content=json.dumps({"error": "Must specify at least one of automation_id, name, control_type, or class_name"}),
                 success=False,
             )
 
@@ -452,6 +485,7 @@ class DesktopClickTool(BaseTool):
                     automation_id=automation_id,
                     name=name,
                     control_type=control_type,
+                    class_name=class_name,
                 )
 
                 if err or target_elem is None:
@@ -511,8 +545,8 @@ class DesktopTypeTool(BaseTool):
         return ToolSpec(
             name="desktop_type",
             description=(
-                "Type or set text in an editable UI control (Edit field, Document, ComboBox) inside a native Windows application. "
-                "Verifies the resulting text value in the control where supported."
+                "Type or set text in an editable UI control (search box, text field, address bar, document) inside a native Windows application or visible desktop browser (e.g. Brave). "
+                "Target controls semantically by automation_id, name, control_type, or class_name. Verifies the typed value upon completion."
             ),
             parameters={
                 "type": "object",
@@ -523,7 +557,7 @@ class DesktopTypeTool(BaseTool):
                     },
                     "window_title": {
                         "type": "string",
-                        "description": "Title or partial title of the target window.",
+                        "description": "Title or partial title of the target window (e.g. 'Brave', 'Notepad').",
                     },
                     "automation_id": {
                         "type": "string",
@@ -531,11 +565,15 @@ class DesktopTypeTool(BaseTool):
                     },
                     "name": {
                         "type": "string",
-                        "description": "Accessible name or placeholder of the target edit control.",
+                        "description": "Accessible name or placeholder of the target edit control (e.g. 'Search', 'Search YouTube').",
                     },
                     "control_type": {
                         "type": "string",
-                        "description": "Control type (e.g. 'Edit', 'Document', 'ComboBox').",
+                        "description": "Control type (e.g. 'Edit', 'ComboBox', 'Document').",
+                    },
+                    "class_name": {
+                        "type": "string",
+                        "description": "Optional class name of the target edit control (e.g. 'ytSearchboxComponentInput').",
                     },
                     "clear_first": {
                         "type": "boolean",
@@ -569,6 +607,7 @@ class DesktopTypeTool(BaseTool):
         automation_id = str(params.get("automation_id", "") or "").strip()
         name = str(params.get("name", "") or "").strip()
         control_type = str(params.get("control_type", "") or "").strip()
+        class_name = str(params.get("class_name", "") or "").strip()
         clear_first = bool(params.get("clear_first", False))
 
         try:
@@ -589,12 +628,13 @@ class DesktopTypeTool(BaseTool):
 
                 target_elem = None
                 # If specific control target provided, resolve it
-                if automation_id or name or control_type:
+                if automation_id or name or control_type or class_name:
                     target_elem, err, candidates = _resolve_control_deterministically(
                         win,
                         automation_id=automation_id,
                         name=name,
                         control_type=control_type,
+                        class_name=class_name,
                     )
                     if err or target_elem is None:
                         return {
@@ -605,7 +645,7 @@ class DesktopTypeTool(BaseTool):
                 else:
                     # Look for the primary editable control in the window
                     for d in win.descendants():
-                        if d.element_info.control_type in ("Edit", "Document"):
+                        if d.element_info.control_type in ("Edit", "ComboBox", "Document"):
                             target_elem = d
                             break
                     if target_elem is None:
@@ -681,8 +721,8 @@ class DesktopPressTool(BaseTool):
         return ToolSpec(
             name="desktop_press",
             description=(
-                "Send a keyboard key or shortcut to the active or specified native Windows application. "
-                "Supports standard keys (e.g. 'Enter', 'Tab', 'Escape', 'Backspace') and shortcuts (e.g. 'ctrl+s', 'alt+f4')."
+                "Send a keyboard key or shortcut to the active or specified native Windows application or visible desktop browser (e.g. Brave). "
+                "Supports standard keys (e.g. 'Enter', 'Tab', 'Escape', 'Backspace') and shortcuts (e.g. 'ctrl+s', 'alt+f4', 'ctrl+t', 'ctrl+w')."
             ),
             parameters={
                 "type": "object",
