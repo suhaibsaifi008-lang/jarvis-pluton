@@ -1287,3 +1287,41 @@ class TestBrowserLifecycle:
             assert "--mute-audio" in kwargs["args"]
         session.close()
 
+    def test_browser_session_user_owned_close_is_noop(self):
+        """User-owned browser sessions (owned_by_jarvis=False) must never be closed by JARVIS."""
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession(owned_by_jarvis=False)
+        mock_p = MagicMock()
+        mock_b = MagicMock()
+        mock_c = MagicMock()
+        mock_page = MagicMock()
+        mock_page.is_closed.return_value = False
+        mock_c.pages = [mock_page]
+
+        session._playwright = mock_p
+        session._browser = mock_b
+        session._context = mock_c
+        session._page = mock_page
+
+        session.close()
+
+        # None of the close or stop methods should have been invoked
+        assert not mock_page.close.called
+        assert not mock_c.close.called
+        assert not mock_b.close.called
+        assert not mock_p.stop.called
+        # The session references must remain untouched
+        assert session._browser is mock_b
+        assert session._context is mock_c
+
+    def test_terminate_playwright_child_processes_protects_user_browsers(self):
+        """Playwright child process termination must ignore user browsers (brave, chrome, msedge, firefox)."""
+        from openjarvis.tools.browser import _terminate_playwright_child_processes, _BrowserSession
+
+        user_session = _BrowserSession(owned_by_jarvis=False)
+        # Should early-return without doing any process enumeration
+        with patch("ctypes.windll.kernel32.CreateToolhelp32Snapshot") as mock_snap:
+            _terminate_playwright_child_processes(session=user_session)
+            assert not mock_snap.called
+

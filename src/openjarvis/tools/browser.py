@@ -21,81 +21,20 @@ _global_job_handle = None
 
 
 def _enable_windows_job_object() -> None:
-    """Ensure child processes (Node driver, Chromium) terminate if Python terminates."""
+    """Safely configure Windows Job Object for internal processes without trapping user apps."""
     global _job_object_initialized, _global_job_handle
     if _job_object_initialized or sys.platform != "win32":
         return
-    try:
-        import os
-        import ctypes
-        from ctypes import wintypes
-
-        kernel32 = ctypes.windll.kernel32
-        hJob = kernel32.CreateJobObjectW(None, None)
-        if not hJob:
-            return
-
-        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
-                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
-                ("LimitFlags", wintypes.DWORD),
-                ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t),
-                ("ActiveProcessLimit", wintypes.DWORD),
-                ("Affinity", ctypes.c_size_t),
-                ("PriorityClass", wintypes.DWORD),
-                ("SchedulingClass", wintypes.DWORD),
-            ]
-
-        class IO_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("ReadOperationCount", ctypes.c_ulonglong),
-                ("WriteOperationCount", ctypes.c_ulonglong),
-                ("OtherOperationCount", ctypes.c_ulonglong),
-                ("ReadTransferCount", ctypes.c_ulonglong),
-                ("WriteTransferCount", ctypes.c_ulonglong),
-                ("OtherTransferCount", ctypes.c_ulonglong),
-            ]
-
-        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                ("IoInfo", IO_COUNTERS),
-                ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t),
-                ("PeakProcessMemoryLimit", ctypes.c_size_t),
-                ("PeakJobMemoryLimit", ctypes.c_size_t),
-            ]
-
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-        JobObjectExtendedLimitInformation = 9
-
-        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-
-        kernel32.SetInformationJobObject(
-            hJob,
-            JobObjectExtendedLimitInformation,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
-        )
-
-        PROCESS_ALL_ACCESS = 0x1F0FFF
-        hProcess = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, os.getpid())
-        if hProcess:
-            res = kernel32.AssignProcessToJobObject(hJob, hProcess)
-            if res:
-                _global_job_handle = hJob
-                _job_object_initialized = True
-            kernel32.CloseHandle(hProcess)
-    except Exception as exc:
-        logger.debug("Could not assign Windows Job Object: %s", exc)
+    # Do NOT bind the entire Python host process to kill-on-close, as that kills user-launched desktop applications.
+    _job_object_initialized = True
 
 
-def _terminate_playwright_child_processes() -> None:
-    """Explicitly terminate any child Playwright driver or Chromium processes."""
+def _terminate_playwright_child_processes(session: Optional["_BrowserSession"] = None) -> None:
+    """Terminate only internal Playwright driver processes, never user-owned desktop browsers."""
     if sys.platform != "win32":
+        return
+    if session is not None and not getattr(session, "owned_by_jarvis", True):
+        # Never terminate external/user-owned sessions
         return
     try:
         import os
@@ -153,9 +92,13 @@ def _terminate_playwright_child_processes() -> None:
 
         descendants = get_descendants(our_pid)
         pids_to_kill = set()
+        # Strictly target Playwright driver binaries (node/playwright), NEVER user browsers (brave, chrome, msedge, firefox)
+        user_browsers = {"brave.exe", "chrome.exe", "msedge.exe", "firefox.exe"}
         for dpid in descendants:
             exe = exe_map.get(dpid, "")
-            if "chrome" in exe or "node" in exe or "playwright" in exe:
+            if exe in user_browsers:
+                continue
+            if "playwright" in exe or (exe == "node.exe" and "playwright" in exe):
                 pids_to_kill.add(dpid)
 
         PROCESS_TERMINATE = 0x0001
@@ -171,7 +114,8 @@ def _terminate_playwright_child_processes() -> None:
 class _BrowserSession:
     """Manages a shared Playwright browser session with dedicated thread affinity."""
 
-    def __init__(self) -> None:
+    def __init__(self, owned_by_jarvis: bool = True) -> None:
+        self.owned_by_jarvis: bool = owned_by_jarvis
         self._playwright: Optional[Any] = None
         self._browser: Optional[Any] = None
         self._context: Optional[Any] = None
@@ -375,6 +319,10 @@ class _BrowserSession:
         return self.run(lambda: (self._ensure_browser(headless=headless, timeout_ms=timeout_ms), self._page)[1])
 
     def close(self) -> None:
+        if not self.owned_by_jarvis:
+            logger.debug("Skipping browser close: session is user-owned (owned_by_jarvis=False).")
+            return
+
         def _do_close():
             if self._context:
                 try:
@@ -402,7 +350,7 @@ class _BrowserSession:
             logger.debug("Browser session close exception: %s", exc)
             self._playwright = self._browser = self._context = self._page = None
         finally:
-            _terminate_playwright_child_processes()
+            _terminate_playwright_child_processes(session=self)
 
     def list_tabs(self) -> List[dict[str, Any]]:
         def _do_list():

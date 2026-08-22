@@ -1251,11 +1251,12 @@ class DesktopActivationManager:
 
         # 5. Strategy: Win32 Subprocess Execution
         try:
+            cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
             proc = subprocess.Popen(
                 [exe_path],
                 shell=False,
                 close_fds=(sys.platform != "win32"),
-                creationflags=0,
+                creationflags=cflags,
             )
             pid = proc.pid if hasattr(proc, "pid") else None
 
@@ -1484,11 +1485,12 @@ class OpenUrlTool(BaseTool):
                 )
 
             try:
+                cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
                 proc = subprocess.Popen(
                     [brave_path, valid_url],
                     shell=False,
                     close_fds=(sys.platform != "win32"),
-                    creationflags=0,
+                    creationflags=cflags,
                 )
                 time.sleep(0.3)
                 poll_code = proc.poll()
@@ -1636,11 +1638,12 @@ class OpenUrlTool(BaseTool):
                 )
 
             try:
+                cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
                 proc = subprocess.Popen(
                     [chrome_path, valid_url],
                     shell=False,
                     close_fds=(sys.platform != "win32"),
-                    creationflags=0,
+                    creationflags=cflags,
                 )
                 time.sleep(0.3)
                 poll_code = proc.poll()
@@ -1788,11 +1791,12 @@ class OpenUrlTool(BaseTool):
                 )
 
             try:
+                cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
                 proc = subprocess.Popen(
                     [edge_path, valid_url],
                     shell=False,
                     close_fds=(sys.platform != "win32"),
-                    creationflags=0,
+                    creationflags=cflags,
                 )
                 time.sleep(0.3)
                 poll_code = proc.poll()

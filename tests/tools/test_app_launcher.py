@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -527,5 +528,69 @@ def test_open_url_timeout_bounded():
                 assert res.success is False
                 data = json.loads(res.content)
                 assert "timed out" in data["error"]
+
+
+def test_open_url_preserves_external_browser_process_and_pid():
+    """TEST 11: Reusing existing browser preserves original PID and does not terminate process."""
+    tool = OpenUrlTool()
+    original_pid = 15044
+    win = {"pid": original_pid, "title": "Brave", "hwnd": 67076, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+            with patch("openjarvis.tools.app_launcher.navigate_active_browser_tab", return_value=(True, {"url": "https://www.youtube.com/", "page_title": "YouTube - Brave", "hwnd": 67076, "foreground_verified": True}, None)):
+                with patch("ctypes.windll.kernel32.TerminateProcess") as mock_term:
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is True
+                    data = json.loads(res.content)
+                    assert data["pid"] == original_pid
+                    assert not mock_term.called
+
+
+def test_open_url_repeated_calls_preserve_same_pid():
+    """TEST 12: Repeated OpenUrl calls against running browser retain same PID across turns."""
+    tool = OpenUrlTool()
+    original_pid = 15044
+    win = {"pid": original_pid, "title": "YouTube - Brave", "hwnd": 67076, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+            with patch("openjarvis.tools.app_launcher.navigate_active_browser_tab", return_value=(True, {"url": "https://www.youtube.com/", "page_title": "YouTube - Brave", "hwnd": 67076, "foreground_verified": True}, None)):
+                res1 = tool.execute(url="youtube", browser="brave")
+                res2 = tool.execute(url="https://www.youtube.com/results?search_query=Minecraft", browser="brave")
+                assert json.loads(res1.content)["pid"] == original_pid
+                assert json.loads(res2.content)["pid"] == original_pid
+
+
+def test_failed_navigation_does_not_kill_user_browser():
+    """TEST 13: Exception or timeout during active tab navigation does not kill user browser."""
+    tool = OpenUrlTool()
+    win = {"pid": 15044, "title": "Brave", "hwnd": 67076, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+            with patch("openjarvis.tools.app_launcher.navigate_active_browser_tab", return_value=(False, {}, "Tab navigation error")):
+                with patch("ctypes.windll.kernel32.TerminateProcess") as mock_term:
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is False
+                    assert not mock_term.called
+
+
+def test_browser_breakaway_creationflags_applied():
+    """TEST 14: Subprocess launches use breakaway creationflags on Windows."""
+    tool = OpenUrlTool()
+    win = {"pid": 20202, "title": "Brave", "hwnd": 20202, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.pid = 20202
+            mock_proc.poll.return_value = None
+            mock_popen.return_value = mock_proc
+            with patch("openjarvis.tools.app_launcher.find_browser_window", side_effect=[(False, None, None), (True, win, None)]):
+                with patch("openjarvis.tools.app_launcher.navigate_active_browser_tab", return_value=(True, {"url": "https://www.youtube.com/", "page_title": "YouTube - Brave", "hwnd": 20202, "foreground_verified": True}, None)):
+                    res = tool.execute(url="youtube", browser="brave")
+                    assert res.success is True
+                    _, kwargs = mock_popen.call_args
+                    # CREATE_BREAKAWAY_FROM_JOB = 0x01000000 | CREATE_NEW_PROCESS_GROUP = 0x00000200
+                    expected_flags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0
+                    assert kwargs.get("creationflags") == expected_flags
+
 
 
