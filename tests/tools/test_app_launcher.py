@@ -247,9 +247,9 @@ def test_command_routing_matrix():
     assert match_deterministic_command("open minecraft") == ("launch_application", {"application": "minecraft"})
     assert match_deterministic_command("open chrome") == ("open_url", {"url": "https://www.google.com/", "browser": "chrome"})
     assert match_deterministic_command("open brave") == ("open_url", {"url": "https://www.google.com/", "browser": "brave"})
-    assert match_deterministic_command("open youtube in brave") == ("open_url", {"url": "youtube", "browser": "brave"})
-    assert match_deterministic_command("open youtube in youtube") == ("open_url", {"url": "youtube", "browser": "default"})
-    assert match_deterministic_command("open youtube") == ("open_url", {"url": "youtube", "browser": "default"})
+    assert match_deterministic_command("open youtube in brave") == ("open_url", {"url": "https://www.youtube.com/", "browser": "brave"})
+    assert match_deterministic_command("open youtube in youtube") == ("open_url", {"url": "https://www.youtube.com/", "browser": "default"})
+    assert match_deterministic_command("open youtube") == ("open_url", {"url": "https://www.youtube.com/", "browser": "default"})
     # Compound instructions must not be hijacked as single app launches
     assert match_deterministic_command("open calculator and calculate 5 multiplied by 6") is None
     assert match_deterministic_command("calculate 5 multiplied by 6") is None
@@ -591,6 +591,151 @@ def test_browser_breakaway_creationflags_applied():
                     # CREATE_BREAKAWAY_FROM_JOB = 0x01000000 | CREATE_NEW_PROCESS_GROUP = 0x00000200
                     expected_flags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0
                     assert kwargs.get("creationflags") == expected_flags
+
+
+def test_deterministic_routing_open_youtube():
+    """TEST 15: 'open youtube' routes to open_url default browser."""
+    match = match_deterministic_command("open youtube")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "youtube" in args["url"]
+    assert args["browser"] == "default"
+    assert not args.get("new_tab", False)
+
+
+def test_deterministic_routing_open_youtube_in_a_new_tab():
+    """TEST 16: 'open youtube in a new tab' routes to open_url with new_tab=True."""
+    match = match_deterministic_command("open youtube in a new tab")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "youtube" in args["url"]
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_youtube_in_a_new_tab_in_brave():
+    """TEST 17: 'open youtube in a new tab in brave' routes to open_url with browser='brave' and new_tab=True."""
+    match = match_deterministic_command("open youtube in a new tab in brave")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "youtube" in args["url"]
+    assert args["browser"] == "brave"
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_youtube_in_a_new_tab_in_brave_browser():
+    """TEST 18: 'open youtube in a new tab in brave browser' routes to open_url with browser='brave' and new_tab=True."""
+    match = match_deterministic_command("open youtube in a new tab in brave browser")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "youtube" in args["url"]
+    assert args["browser"] == "brave"
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_google_in_a_new_tab():
+    """TEST 19: 'open google in a new tab' routes to open_url with new_tab=True."""
+    match = match_deterministic_command("open google in a new tab")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "google" in args["url"]
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_github_in_a_new_tab():
+    """TEST 20: 'open github.com in a new tab' routes to open_url with new_tab=True."""
+    match = match_deterministic_command("open github.com in a new tab")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert "github.com" in args["url"]
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_https_url_in_a_new_tab():
+    """TEST 21: 'open https://youtube.com in a new tab' preserves URL and sets new_tab=True."""
+    match = match_deterministic_command("open https://youtube.com in a new tab")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "open_url"
+    assert args["url"] == "https://youtube.com"
+    assert args.get("new_tab") is True
+
+
+def test_deterministic_routing_open_calculator():
+    """TEST 22: 'open calculator' routes to launch_application."""
+    match = match_deterministic_command("open calculator")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "launch_application"
+    assert args["application"] == "calculator"
+
+
+def test_deterministic_routing_open_paint():
+    """TEST 23: 'open paint' routes to launch_application."""
+    match = match_deterministic_command("open paint")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "launch_application"
+    assert args["application"] == "paint"
+
+
+def test_deterministic_routing_open_notepad():
+    """TEST 24: 'open notepad' routes to launch_application."""
+    match = match_deterministic_command("open notepad")
+    assert match is not None
+    tool_name, args = match
+    assert tool_name == "launch_application"
+    assert args["application"] == "notepad"
+
+
+def test_open_url_new_tab_execution_verified():
+    """TEST 25: OpenUrlTool with new_tab=True calls open_browser_new_tab and verifies new tab metadata."""
+    tool = OpenUrlTool()
+    win = {"pid": 15044, "title": "Brave", "hwnd": 67076, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+            with patch("openjarvis.tools.app_launcher.open_browser_new_tab", return_value=(True, {
+                "url": "https://www.youtube.com/",
+                "page_title": "YouTube - Brave",
+                "hwnd": 67076,
+                "foreground_verified": True,
+                "new_tab_created": True,
+                "active_tab_verified": True,
+                "active_page_url_verified": True,
+                "page_title_verified": True,
+                "tab_count_before": 2,
+                "tab_count_after": 3,
+            }, None)):
+                res = tool.execute(url="youtube", browser="brave", new_tab=True)
+                assert res.success is True
+                data = json.loads(res.content)
+                assert data["new_tab_created"] is True
+                assert data["active_tab_verified"] is True
+                assert data["tab_count_after"] == 3
+
+
+def test_open_url_new_window_execution_verified():
+    """TEST 26: OpenUrlTool with new_window=True spawns browser with --new-window flag."""
+    tool = OpenUrlTool()
+    win = {"pid": 30303, "title": "YouTube - Brave", "hwnd": 30303, "class": "Chrome_WidgetWin_1", "exe": "brave.exe"}
+    with patch("openjarvis.tools.app_launcher.find_brave_executable", return_value="C:\\Brave\\brave.exe"):
+        with patch("subprocess.Popen") as mock_popen:
+            mock_proc = MagicMock()
+            mock_proc.pid = 30303
+            mock_proc.poll.return_value = None
+            mock_popen.return_value = mock_proc
+            with patch("openjarvis.tools.app_launcher.find_browser_window", return_value=(True, win, None)):
+                with patch("openjarvis.tools.app_launcher.navigate_active_browser_tab", return_value=(True, {"url": "https://www.youtube.com/", "page_title": "YouTube - Brave", "hwnd": 30303, "foreground_verified": True}, None)):
+                    res = tool.execute(url="youtube", browser="brave", new_window=True)
+                    assert res.success is True
+                    args_called, _ = mock_popen.call_args
+                    assert "--new-window" in args_called[0]
+
 
 
 

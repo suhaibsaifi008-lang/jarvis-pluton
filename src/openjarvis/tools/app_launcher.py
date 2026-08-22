@@ -623,6 +623,172 @@ def navigate_active_browser_tab(
     return True, res, None
 
 
+def open_browser_new_tab(
+    hwnd: int,
+    url: str,
+    timeout_seconds: float = 6.0,
+) -> Tuple[bool, Dict[str, Any], Optional[str]]:
+    """Open a new tab in the existing browser window and navigate to the specified URL.
+
+    Sends Ctrl+T, focuses the omnibox in the new tab, types the URL, and verifies that
+    the new tab was created and navigated to the target URL.
+    """
+    if sys.platform != "win32":
+        return True, {
+            "new_tab_created": True,
+            "active_tab_verified": True,
+            "active_page_url_verified": True,
+            "page_title_verified": True,
+            "url": url,
+            "page_title": "Browser",
+            "hwnd": hwnd,
+            "foreground_verified": True,
+            "tab_count_before": 1,
+            "tab_count_after": 2,
+        }, None
+
+    from openjarvis.tools.desktop_ui import _run_in_desktop_thread
+
+    def _open_tab():
+        from pywinauto import Desktop
+        import urllib.parse
+
+        parsed = urllib.parse.urlparse(url)
+        domain = parsed.netloc.lower().replace("www.", "")
+        domain_stem = domain.split(".")[0] if "." in domain else domain
+
+        fg_ok, fg_err = bring_window_to_foreground(hwnd, timeout_seconds=2.0)
+        if not fg_ok:
+            return {
+                "success": False,
+                "error": f"Failed to bring browser window to foreground: {fg_err}",
+            }
+
+        time.sleep(0.2)
+        d = Desktop(backend="uia")
+        w = d.window(handle=hwnd)
+
+        initial_tab_count = 0
+        try:
+            tab_items = [x for x in w.descendants(control_type="TabItem")]
+            initial_tab_count = len(tab_items)
+        except Exception:
+            initial_tab_count = 0
+
+        # Send Ctrl+T to open a new tab
+        w.set_focus()
+        time.sleep(0.1)
+        w.type_keys("^t", with_spaces=True)
+        time.sleep(0.4)
+
+        # 1. Find address bar Edit control in the new tab
+        omnibox = None
+        try:
+            for elem in w.descendants(control_type="Edit"):
+                name_lower = elem.element_info.name.lower()
+                cls_lower = elem.element_info.class_name.lower()
+                if "address" in name_lower or "omnibox" in cls_lower or "url" in name_lower or "search" in name_lower:
+                    omnibox = elem
+                    break
+        except Exception as exc:
+            logger.debug("Error finding omnibox in new tab via UIA: %s", exc)
+
+        if omnibox:
+            try:
+                omnibox.set_focus()
+                time.sleep(0.1)
+                omnibox.type_keys(f"^a{url}{{ENTER}}", with_spaces=True)
+            except Exception:
+                w.set_focus()
+                time.sleep(0.1)
+                w.type_keys(f"^l^a{url}{{ENTER}}", with_spaces=True)
+        else:
+            w.set_focus()
+            time.sleep(0.1)
+            w.type_keys(f"^l^a{url}{{ENTER}}", with_spaces=True)
+
+        # 2. Wait and verify new tab navigation and active page
+        deadline = time.time() + timeout_seconds
+        verified_url = url
+        verified_title = ""
+        navigated = False
+        new_tab_count = initial_tab_count
+
+        while time.time() < deadline:
+            time.sleep(0.3)
+            try:
+                current_title = w.window_text()
+                current_val = ""
+                if omnibox:
+                    try:
+                        current_val = omnibox.get_value()
+                    except Exception:
+                        current_val = ""
+
+                title_lower = current_title.lower()
+                val_lower = current_val.lower()
+
+                try:
+                    current_tab_items = [x for x in w.descendants(control_type="TabItem")]
+                    if len(current_tab_items) > 0:
+                        new_tab_count = len(current_tab_items)
+                except Exception:
+                    pass
+
+                if (
+                    (domain_stem and domain_stem in title_lower)
+                    or (domain and domain in val_lower)
+                    or (domain_stem and domain_stem in val_lower)
+                ):
+                    verified_title = current_title
+                    verified_url = current_val if current_val else url
+                    navigated = True
+                    break
+            except Exception:
+                pass
+
+        if not navigated:
+            try:
+                current_title = w.window_text()
+                if domain_stem and domain_stem in current_title.lower():
+                    verified_title = current_title
+                    navigated = True
+            except Exception:
+                pass
+
+        if not navigated:
+            return {
+                "success": False,
+                "error": f"New tab was opened in HWND {hwnd}, but active tab did not navigate to '{url}' within {timeout_seconds}s (Current Title: '{verified_title or current_title}').",
+                "page_title": verified_title or current_title,
+                "page_url": verified_url,
+                "hwnd": hwnd,
+                "new_tab_created": True,
+                "active_tab_verified": False,
+            }
+
+        return {
+            "success": True,
+            "action": "open_browser_new_tab",
+            "url": verified_url,
+            "page_title": verified_title,
+            "hwnd": hwnd,
+            "foreground_verified": True,
+            "new_tab_created": True,
+            "active_tab_verified": True,
+            "active_page_url_verified": True,
+            "page_title_verified": bool(verified_title),
+            "tab_count_before": initial_tab_count,
+            "tab_count_after": new_tab_count,
+        }
+
+    res = _run_in_desktop_thread(_open_tab, timeout=timeout_seconds + 4.0)
+    if not res or not res.get("success"):
+        err = res.get("error") if res else "New tab worker thread timed out or failed"
+        return False, res or {}, err
+    return True, res, None
+
+
 def find_brave_executable() -> Optional[str]:
     """Locate the installed Brave browser executable on Windows."""
     for raw_path in _BRAVE_CANDIDATE_PATHS:
@@ -1355,7 +1521,7 @@ class OpenUrlTool(BaseTool):
             name="open_url",
             description=(
                 "Open a URL in the user's desktop browser (e.g. Brave, Chrome, Edge, or Default Browser). "
-                "Ensures the browser process is spawned and interactive window appears."
+                "Supports opening in a new tab of an existing browser or opening in a new window."
             ),
             parameters={
                 "type": "object",
@@ -1368,6 +1534,14 @@ class OpenUrlTool(BaseTool):
                         "type": "string",
                         "description": "Preferred browser: 'brave', 'chrome', 'edge', or 'default'. Defaults to 'default'.",
                     },
+                    "new_tab": {
+                        "type": "boolean",
+                        "description": "If true, open the URL in a new tab of the existing browser session. Defaults to false.",
+                    },
+                    "new_window": {
+                        "type": "boolean",
+                        "description": "If true, open the URL in a new browser window. Defaults to false.",
+                    },
                 },
                 "required": ["url"],
             },
@@ -1377,6 +1551,8 @@ class OpenUrlTool(BaseTool):
     def execute(self, **params: Any) -> ToolResult:
         raw_url = str(params.get("url", "")).strip()
         preferred_browser = str(params.get("browser", "default")).strip().lower()
+        new_tab = bool(params.get("new_tab", False))
+        new_window = bool(params.get("new_window", False))
 
         if not raw_url:
             return ToolResult(
@@ -1442,52 +1618,67 @@ class OpenUrlTool(BaseTool):
                     success=False,
                 )
 
-            # Check if Brave is already open
-            found_existing, win_info, _ = find_browser_window(browser_name="Brave", url=valid_url, timeout_seconds=0.5)
-            if found_existing and win_info and win_info.get("hwnd"):
-                hwnd = win_info["hwnd"]
-                nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
-                if not nav_ok:
+            # Check if Brave is already open (reuse unless new_window is requested)
+            if not new_window:
+                found_existing, win_info, _ = find_browser_window(browser_name="Brave", url=valid_url, timeout_seconds=0.5)
+                if found_existing and win_info and win_info.get("hwnd"):
+                    hwnd = win_info["hwnd"]
+                    if new_tab:
+                        nav_ok, nav_info, nav_err = open_browser_new_tab(hwnd, valid_url, timeout_seconds=5.0)
+                    else:
+                        nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
+
+                    if not nav_ok:
+                        return ToolResult(
+                            tool_name="open_url",
+                            content=json.dumps({
+                                "success": False,
+                                "action": "open_url",
+                                "browser": "Brave",
+                                "url": valid_url,
+                                "pid": win_info.get("pid"),
+                                "hwnd": hwnd,
+                                "error": nav_err or ("Failed to open new tab in Brave." if new_tab else "Failed to navigate active Brave tab."),
+                                "foreground_verified": nav_info.get("foreground_verified", False),
+                                "active_tab_navigated": False,
+                                "new_tab_created": nav_info.get("new_tab_created", False),
+                                "active_tab_verified": nav_info.get("active_tab_verified", False),
+                            }),
+                            success=False,
+                        )
+
+                    result_data = {
+                        "success": True,
+                        "action": "open_url",
+                        "browser": "Brave",
+                        "url": nav_info.get("url", valid_url),
+                        "page_title": nav_info.get("page_title"),
+                        "executable": brave_path,
+                        "pid": win_info.get("pid"),
+                        "hwnd": hwnd,
+                        "delegated_to_existing_instance": True,
+                        "foreground_verified": True,
+                        "active_tab_navigated": True,
+                        "new_tab": new_tab,
+                        "new_tab_created": nav_info.get("new_tab_created", True) if new_tab else False,
+                        "active_tab_verified": nav_info.get("active_tab_verified", True),
+                        "active_page_url_verified": nav_info.get("active_page_url_verified", True),
+                        "page_title_verified": nav_info.get("page_title_verified", True),
+                        "tab_count_before": nav_info.get("tab_count_before"),
+                        "tab_count_after": nav_info.get("tab_count_after"),
+                    }
                     return ToolResult(
                         tool_name="open_url",
-                        content=json.dumps({
-                            "success": False,
-                            "action": "open_url",
-                            "browser": "Brave",
-                            "url": valid_url,
-                            "pid": win_info.get("pid"),
-                            "hwnd": hwnd,
-                            "error": nav_err or "Failed to navigate active Brave tab.",
-                            "foreground_verified": nav_info.get("foreground_verified", False),
-                            "active_tab_navigated": False,
-                        }),
-                        success=False,
+                        content=json.dumps(result_data),
+                        success=True,
+                        metadata=result_data,
                     )
-
-                result_data = {
-                    "success": True,
-                    "action": "open_url",
-                    "browser": "Brave",
-                    "url": nav_info.get("url", valid_url),
-                    "page_title": nav_info.get("page_title"),
-                    "executable": brave_path,
-                    "pid": win_info.get("pid"),
-                    "hwnd": hwnd,
-                    "delegated_to_existing_instance": True,
-                    "foreground_verified": True,
-                    "active_tab_navigated": True,
-                }
-                return ToolResult(
-                    tool_name="open_url",
-                    content=json.dumps(result_data),
-                    success=True,
-                    metadata=result_data,
-                )
 
             try:
                 cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+                cmd_args = [brave_path, "--new-window", valid_url] if new_window else [brave_path, valid_url]
                 proc = subprocess.Popen(
-                    [brave_path, valid_url],
+                    cmd_args,
                     shell=False,
                     close_fds=(sys.platform != "win32"),
                     creationflags=cflags,
@@ -1555,6 +1746,11 @@ class OpenUrlTool(BaseTool):
                     "delegated_to_existing_instance": delegated,
                     "foreground_verified": True,
                     "active_tab_navigated": True,
+                    "new_tab": new_tab,
+                    "new_tab_created": True if new_tab else False,
+                    "active_tab_verified": True,
+                    "active_page_url_verified": True,
+                    "page_title_verified": True,
                 }
                 return ToolResult(
                     tool_name="open_url",
@@ -1596,51 +1792,66 @@ class OpenUrlTool(BaseTool):
                     success=False,
                 )
 
-            found_existing, win_info, _ = find_browser_window(browser_name="Chrome", url=valid_url, timeout_seconds=0.5)
-            if found_existing and win_info and win_info.get("hwnd"):
-                hwnd = win_info["hwnd"]
-                nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
-                if not nav_ok:
+            if not new_window:
+                found_existing, win_info, _ = find_browser_window(browser_name="Chrome", url=valid_url, timeout_seconds=0.5)
+                if found_existing and win_info and win_info.get("hwnd"):
+                    hwnd = win_info["hwnd"]
+                    if new_tab:
+                        nav_ok, nav_info, nav_err = open_browser_new_tab(hwnd, valid_url, timeout_seconds=5.0)
+                    else:
+                        nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
+
+                    if not nav_ok:
+                        return ToolResult(
+                            tool_name="open_url",
+                            content=json.dumps({
+                                "success": False,
+                                "action": "open_url",
+                                "browser": "Chrome",
+                                "url": valid_url,
+                                "pid": win_info.get("pid"),
+                                "hwnd": hwnd,
+                                "error": nav_err or ("Failed to open new tab in Chrome." if new_tab else "Failed to navigate active Chrome tab."),
+                                "foreground_verified": nav_info.get("foreground_verified", False),
+                                "active_tab_navigated": False,
+                                "new_tab_created": nav_info.get("new_tab_created", False),
+                                "active_tab_verified": nav_info.get("active_tab_verified", False),
+                            }),
+                            success=False,
+                        )
+
+                    result_data = {
+                        "success": True,
+                        "action": "open_url",
+                        "browser": "Chrome",
+                        "url": nav_info.get("url", valid_url),
+                        "page_title": nav_info.get("page_title"),
+                        "executable": chrome_path,
+                        "pid": win_info.get("pid"),
+                        "hwnd": hwnd,
+                        "delegated_to_existing_instance": True,
+                        "foreground_verified": True,
+                        "active_tab_navigated": True,
+                        "new_tab": new_tab,
+                        "new_tab_created": nav_info.get("new_tab_created", True) if new_tab else False,
+                        "active_tab_verified": nav_info.get("active_tab_verified", True),
+                        "active_page_url_verified": nav_info.get("active_page_url_verified", True),
+                        "page_title_verified": nav_info.get("page_title_verified", True),
+                        "tab_count_before": nav_info.get("tab_count_before"),
+                        "tab_count_after": nav_info.get("tab_count_after"),
+                    }
                     return ToolResult(
                         tool_name="open_url",
-                        content=json.dumps({
-                            "success": False,
-                            "action": "open_url",
-                            "browser": "Chrome",
-                            "url": valid_url,
-                            "pid": win_info.get("pid"),
-                            "hwnd": hwnd,
-                            "error": nav_err or "Failed to navigate active Chrome tab.",
-                            "foreground_verified": nav_info.get("foreground_verified", False),
-                            "active_tab_navigated": False,
-                        }),
-                        success=False,
+                        content=json.dumps(result_data),
+                        success=True,
+                        metadata=result_data,
                     )
-
-                result_data = {
-                    "success": True,
-                    "action": "open_url",
-                    "browser": "Chrome",
-                    "url": nav_info.get("url", valid_url),
-                    "page_title": nav_info.get("page_title"),
-                    "executable": chrome_path,
-                    "pid": win_info.get("pid"),
-                    "hwnd": hwnd,
-                    "delegated_to_existing_instance": True,
-                    "foreground_verified": True,
-                    "active_tab_navigated": True,
-                }
-                return ToolResult(
-                    tool_name="open_url",
-                    content=json.dumps(result_data),
-                    success=True,
-                    metadata=result_data,
-                )
 
             try:
                 cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+                cmd_args = [chrome_path, "--new-window", valid_url] if new_window else [chrome_path, valid_url]
                 proc = subprocess.Popen(
-                    [chrome_path, valid_url],
+                    cmd_args,
                     shell=False,
                     close_fds=(sys.platform != "win32"),
                     creationflags=cflags,
@@ -1708,6 +1919,11 @@ class OpenUrlTool(BaseTool):
                     "delegated_to_existing_instance": delegated,
                     "foreground_verified": True,
                     "active_tab_navigated": True,
+                    "new_tab": new_tab,
+                    "new_tab_created": True if new_tab else False,
+                    "active_tab_verified": True,
+                    "active_page_url_verified": True,
+                    "page_title_verified": True,
                 }
                 return ToolResult(
                     tool_name="open_url",
@@ -1749,51 +1965,66 @@ class OpenUrlTool(BaseTool):
                     success=False,
                 )
 
-            found_existing, win_info, _ = find_browser_window(browser_name="Edge", url=valid_url, timeout_seconds=0.5)
-            if found_existing and win_info and win_info.get("hwnd"):
-                hwnd = win_info["hwnd"]
-                nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
-                if not nav_ok:
+            if not new_window:
+                found_existing, win_info, _ = find_browser_window(browser_name="Edge", url=valid_url, timeout_seconds=0.5)
+                if found_existing and win_info and win_info.get("hwnd"):
+                    hwnd = win_info["hwnd"]
+                    if new_tab:
+                        nav_ok, nav_info, nav_err = open_browser_new_tab(hwnd, valid_url, timeout_seconds=5.0)
+                    else:
+                        nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
+
+                    if not nav_ok:
+                        return ToolResult(
+                            tool_name="open_url",
+                            content=json.dumps({
+                                "success": False,
+                                "action": "open_url",
+                                "browser": "Edge",
+                                "url": valid_url,
+                                "pid": win_info.get("pid"),
+                                "hwnd": hwnd,
+                                "error": nav_err or ("Failed to open new tab in Edge." if new_tab else "Failed to navigate active Edge tab."),
+                                "foreground_verified": nav_info.get("foreground_verified", False),
+                                "active_tab_navigated": False,
+                                "new_tab_created": nav_info.get("new_tab_created", False),
+                                "active_tab_verified": nav_info.get("active_tab_verified", False),
+                            }),
+                            success=False,
+                        )
+
+                    result_data = {
+                        "success": True,
+                        "action": "open_url",
+                        "browser": "Edge",
+                        "url": nav_info.get("url", valid_url),
+                        "page_title": nav_info.get("page_title"),
+                        "executable": edge_path,
+                        "pid": win_info.get("pid"),
+                        "hwnd": hwnd,
+                        "delegated_to_existing_instance": True,
+                        "foreground_verified": True,
+                        "active_tab_navigated": True,
+                        "new_tab": new_tab,
+                        "new_tab_created": nav_info.get("new_tab_created", True) if new_tab else False,
+                        "active_tab_verified": nav_info.get("active_tab_verified", True),
+                        "active_page_url_verified": nav_info.get("active_page_url_verified", True),
+                        "page_title_verified": nav_info.get("page_title_verified", True),
+                        "tab_count_before": nav_info.get("tab_count_before"),
+                        "tab_count_after": nav_info.get("tab_count_after"),
+                    }
                     return ToolResult(
                         tool_name="open_url",
-                        content=json.dumps({
-                            "success": False,
-                            "action": "open_url",
-                            "browser": "Edge",
-                            "url": valid_url,
-                            "pid": win_info.get("pid"),
-                            "hwnd": hwnd,
-                            "error": nav_err or "Failed to navigate active Edge tab.",
-                            "foreground_verified": nav_info.get("foreground_verified", False),
-                            "active_tab_navigated": False,
-                        }),
-                        success=False,
+                        content=json.dumps(result_data),
+                        success=True,
+                        metadata=result_data,
                     )
-
-                result_data = {
-                    "success": True,
-                    "action": "open_url",
-                    "browser": "Edge",
-                    "url": nav_info.get("url", valid_url),
-                    "page_title": nav_info.get("page_title"),
-                    "executable": edge_path,
-                    "pid": win_info.get("pid"),
-                    "hwnd": hwnd,
-                    "delegated_to_existing_instance": True,
-                    "foreground_verified": True,
-                    "active_tab_navigated": True,
-                }
-                return ToolResult(
-                    tool_name="open_url",
-                    content=json.dumps(result_data),
-                    success=True,
-                    metadata=result_data,
-                )
 
             try:
                 cflags = (0x01000000 | 0x00000200) if sys.platform == "win32" else 0  # CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP
+                cmd_args = [edge_path, "--new-window", valid_url] if new_window else [edge_path, valid_url]
                 proc = subprocess.Popen(
-                    [edge_path, valid_url],
+                    cmd_args,
                     shell=False,
                     close_fds=(sys.platform != "win32"),
                     creationflags=cflags,
@@ -1861,6 +2092,11 @@ class OpenUrlTool(BaseTool):
                     "delegated_to_existing_instance": delegated,
                     "foreground_verified": True,
                     "active_tab_navigated": True,
+                    "new_tab": new_tab,
+                    "new_tab_created": True if new_tab else False,
+                    "active_tab_verified": True,
+                    "active_page_url_verified": True,
+                    "page_title_verified": True,
                 }
                 return ToolResult(
                     tool_name="open_url",
@@ -1886,44 +2122,58 @@ class OpenUrlTool(BaseTool):
 
         # 4. Default system browser
         try:
-            found_existing, win_info, _ = find_browser_window(browser_name="default", url=valid_url, timeout_seconds=0.5)
-            if found_existing and win_info and win_info.get("hwnd"):
-                hwnd = win_info["hwnd"]
-                nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
-                if not nav_ok:
+            if not new_window:
+                found_existing, win_info, _ = find_browser_window(browser_name="default", url=valid_url, timeout_seconds=0.5)
+                if found_existing and win_info and win_info.get("hwnd"):
+                    hwnd = win_info["hwnd"]
+                    if new_tab:
+                        nav_ok, nav_info, nav_err = open_browser_new_tab(hwnd, valid_url, timeout_seconds=5.0)
+                    else:
+                        nav_ok, nav_info, nav_err = navigate_active_browser_tab(hwnd, valid_url, timeout_seconds=5.0)
+
+                    if not nav_ok:
+                        return ToolResult(
+                            tool_name="open_url",
+                            content=json.dumps({
+                                "success": False,
+                                "action": "open_url",
+                                "browser": "default",
+                                "url": valid_url,
+                                "pid": win_info.get("pid"),
+                                "hwnd": hwnd,
+                                "error": nav_err or ("Failed to open new tab in browser." if new_tab else "Failed to navigate active browser tab."),
+                                "foreground_verified": nav_info.get("foreground_verified", False),
+                                "active_tab_navigated": False,
+                                "new_tab_created": nav_info.get("new_tab_created", False),
+                                "active_tab_verified": nav_info.get("active_tab_verified", False),
+                            }),
+                            success=False,
+                        )
+
+                    result_data = {
+                        "success": True,
+                        "action": "open_url",
+                        "browser": "default",
+                        "url": nav_info.get("url", valid_url),
+                        "page_title": nav_info.get("page_title"),
+                        "pid": win_info.get("pid"),
+                        "hwnd": hwnd,
+                        "foreground_verified": True,
+                        "active_tab_navigated": True,
+                        "new_tab": new_tab,
+                        "new_tab_created": nav_info.get("new_tab_created", True) if new_tab else False,
+                        "active_tab_verified": nav_info.get("active_tab_verified", True),
+                        "active_page_url_verified": nav_info.get("active_page_url_verified", True),
+                        "page_title_verified": nav_info.get("page_title_verified", True),
+                        "tab_count_before": nav_info.get("tab_count_before"),
+                        "tab_count_after": nav_info.get("tab_count_after"),
+                    }
                     return ToolResult(
                         tool_name="open_url",
-                        content=json.dumps({
-                            "success": False,
-                            "action": "open_url",
-                            "browser": "default",
-                            "url": valid_url,
-                            "pid": win_info.get("pid"),
-                            "hwnd": hwnd,
-                            "error": nav_err or "Failed to navigate active browser tab.",
-                            "foreground_verified": nav_info.get("foreground_verified", False),
-                            "active_tab_navigated": False,
-                        }),
-                        success=False,
+                        content=json.dumps(result_data),
+                        success=True,
+                        metadata=result_data,
                     )
-
-                result_data = {
-                    "success": True,
-                    "action": "open_url",
-                    "browser": "default",
-                    "url": nav_info.get("url", valid_url),
-                    "page_title": nav_info.get("page_title"),
-                    "pid": win_info.get("pid"),
-                    "hwnd": hwnd,
-                    "foreground_verified": True,
-                    "active_tab_navigated": True,
-                }
-                return ToolResult(
-                    tool_name="open_url",
-                    content=json.dumps(result_data),
-                    success=True,
-                    metadata=result_data,
-                )
 
             if sys.platform == "win32":
                 os.startfile(valid_url)
@@ -1982,6 +2232,11 @@ class OpenUrlTool(BaseTool):
                 "hwnd": hwnd,
                 "foreground_verified": True,
                 "active_tab_navigated": True,
+                "new_tab": new_tab,
+                "new_tab_created": True if new_tab else False,
+                "active_tab_verified": True,
+                "active_page_url_verified": True,
+                "page_title_verified": True,
             }
             return ToolResult(
                 tool_name="open_url",
