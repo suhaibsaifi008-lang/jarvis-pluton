@@ -46,7 +46,7 @@ class OrchestratorAgent(ToolUsingAgent):
 
     agent_id = "orchestrator"
     _default_temperature = 0.7
-    _default_max_tokens = 1024
+    _default_max_tokens = 2048
     _default_max_turns = 10
 
     def __init__(
@@ -90,6 +90,66 @@ class OrchestratorAgent(ToolUsingAgent):
         context: Optional[AgentContext] = None,
         **kwargs: Any,
     ) -> AgentResult:
+        # Check deterministic high-confidence system commands
+        try:
+            from openjarvis.learning.routing.command_router import match_deterministic_command
+
+            det_cmd = match_deterministic_command(input)
+            if det_cmd:
+                tool_name, tool_args = det_cmd
+                tool_call = ToolCall(id="det_call_1", name=tool_name, arguments=json.dumps(tool_args))
+                denial = self._check_tool_allowed(tool_call)
+                if denial is not None:
+                    tool_res = denial
+                else:
+                    if tool_name in self._executor._tools:
+                        tool_res = self._executor.execute(tool_call)
+                    else:
+                        from openjarvis.core.registry import ToolRegistry
+
+                        if ToolRegistry.contains(tool_name):
+                            instantiated = ToolRegistry.create(tool_name)
+                            self._executor._tools[tool_name] = instantiated
+                            tool_res = self._executor.execute(tool_call)
+                        else:
+                            tool_res = ToolResult(
+                                tool_name=tool_name,
+                                content=f"Tool '{tool_name}' is not registered.",
+                                success=False,
+                            )
+
+                try:
+                    res_data = json.loads(tool_res.content) if isinstance(tool_res.content, str) else {}
+                except Exception:
+                    res_data = {}
+
+                if tool_res.success:
+                    if tool_name == "launch_application":
+                        target = res_data.get("target") or tool_args.get("application", "Application")
+                        final_msg = f"I've opened {target} for you."
+                    elif tool_name == "open_url":
+                        browser_name = res_data.get("browser", "your browser")
+                        url = res_data.get("url", tool_args.get("url", ""))
+                        if browser_name == "default":
+                            final_msg = f"Opened {url} in your default browser."
+                        else:
+                            final_msg = f"Opened {url} in {browser_name}."
+                    else:
+                        final_msg = "Action completed successfully."
+                else:
+                    err = res_data.get("error") or tool_res.content
+                    final_msg = f"Failed to execute {tool_name}: {err}"
+
+                self._emit_turn_end(turns=1, content_length=len(final_msg))
+                return AgentResult(
+                    content=final_msg,
+                    tool_results=[tool_res],
+                    turns=1,
+                    metadata={"prompt_tokens": 0, "completion_tokens": len(final_msg) // 4, "total_tokens": len(final_msg) // 4},
+                )
+        except Exception:
+            logger.exception("Deterministic command routing failed, falling back to model")
+
         if self._mode == "structured":
             return self._run_structured(input, context, **kwargs)
         return self._run_function_calling(input, context, **kwargs)

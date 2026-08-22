@@ -64,20 +64,46 @@ export default function App() {
     return () => clearInterval(interval);
   }, [importOverlay]);
 
-  // Fetch models on mount
+  // Fetch models on mount and retry while empty/loading
   useEffect(() => {
-    fetchModels()
-      .then((m) => {
-        setModels(m);
-      })
-      .catch(() => setModels([]))
-      .finally(() => setModelsLoading(false));
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const [modelsList, info] = await Promise.all([
+          fetchModels().catch(() => []),
+          fetchServerInfo().catch(() => null),
+        ]);
+        if (cancelled) return;
+        if (info) setServerInfo(info);
+        if (modelsList.length > 0) {
+          setModels(modelsList);
+        } else if (info?.model) {
+          setModels([{ id: info.model, object: 'model', created: 0, owned_by: 'openjarvis' }]);
+        }
+      } catch {
+        // Non-fatal
+      } finally {
+        if (!cancelled) setModelsLoading(false);
+      }
+    };
 
-  // Fetch server info
-  useEffect(() => {
-    fetchServerInfo().then(setServerInfo).catch(() => {});
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    load();
+    const interval = setInterval(() => {
+      const state = useAppStore.getState();
+      if (state.models.length === 0 || !state.selectedModel) {
+        load();
+      }
+    }, 3000);
+
+    const onFocus = () => load();
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [setModels, setModelsLoading, setServerInfo]);
 
   // Poll savings and optionally share to Supabase
   useEffect(() => {

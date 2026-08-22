@@ -1,12 +1,13 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { Send, Square, Paperclip, Search } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAppStore, generateId } from '../../lib/store';
+import { useAppStore, generateId, isEmbedOnlyModel } from '../../lib/store';
 import { streamChat, streamResearch } from '../../lib/sse';
-import { fetchSavings, getBase } from '../../lib/api';
+import { fetchSavings, getBase, synthesizeSpeech } from '../../lib/api';
 import { listConnectors, getSyncStatus } from '../../lib/connectors-api';
 import { serializeToolCallArguments } from '../../lib/tool-call';
 import { MicButton } from './MicButton';
+import { StatusBar } from './StatusBar';
 import { useSpeech } from '../../hooks/useSpeech';
 import type {
   ChatMessage,
@@ -83,6 +84,8 @@ export function InputArea() {
 
   const activeId = useAppStore((s) => s.activeId);
   const selectedModel = useAppStore((s) => s.selectedModel);
+  const models = useAppStore((s) => s.models);
+  const modelsLoading = useAppStore((s) => s.modelsLoading);
   const streamState = useAppStore((s) => s.streamState);
   const messages = useAppStore((s) => s.messages);
   const speechEnabled = useAppStore((s) => s.settings.speechEnabled);
@@ -94,6 +97,7 @@ export function InputArea() {
   const setStreamState = useAppStore((s) => s.setStreamState);
   const resetStream = useAppStore((s) => s.resetStream);
   const modelLoading = useAppStore((s) => s.modelLoading);
+  const setIsSpeaking = useAppStore((s) => s.setIsSpeaking);
   const deepResearch = useAppStore((s) => s.deepResearch);
   const setDeepResearch = useAppStore((s) => s.setDeepResearch);
   const corpusSync = useResearchCorpusSync(deepResearch);
@@ -136,50 +140,40 @@ export function InputArea() {
     }
   }, [speechError]);
 
-  const handleMicClick = useCallback(async () => {
-    if (speechState === 'recording') {
-      try {
-        const text = await stopRecording();
-        if (text) {
-          setInput((prev) => (prev ? prev + ' ' + text : text));
+  const wasVoiceInputRef = useRef(false);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const sendMessage = useCallback(
+    async (contentOverride?: string) => {
+      const content = (contentOverride !== undefined ? contentOverride : input).trim();
+      if (!content || streamState.isStreaming) return;
+
+      let activeModel = selectedModel;
+      if (!activeModel) {
+        const state = useAppStore.getState();
+        const chatModels = state.models.filter((m) => !isEmbedOnlyModel(m.id));
+        const fallback =
+          (state.settings.defaultModel && chatModels.some((m) => m.id === state.settings.defaultModel) && state.settings.defaultModel) ||
+          (state.serverInfo?.model && chatModels.some((m) => m.id === state.serverInfo?.model) && state.serverInfo.model) ||
+          chatModels[0]?.id ||
+          (state.serverInfo?.model && !isEmbedOnlyModel(state.serverInfo.model) ? state.serverInfo.model : '');
+        if (fallback) {
+          activeModel = fallback;
+          state.setSelectedModel(fallback);
+          prevModelRef.current = fallback;
         }
-      } catch {
-        // Error is captured in useSpeech
       }
-    } else {
-      await startRecording();
-    }
-  }, [speechState, startRecording, stopRecording]);
 
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 200) + 'px';
-  }, [input]);
+      if (!activeModel) {
+        toast.error('Pick a model first (⌘K)');
+        return;
+      }
 
-  const stopStreaming = useCallback(() => {
-    abortRef.current?.abort();
-    if (timerRef.current) {
-      clearInterval(timerRef.current);
-      timerRef.current = null;
-    }
-    resetStream();
-  }, [resetStream]);
-
-  const sendMessage = useCallback(async () => {
-    const content = input.trim();
-    if (!content || streamState.isStreaming) return;
-    if (!selectedModel) {
-      toast.error('Pick a model first (⌘K)');
-      return;
-    }
-
-    setInput('');
+      setInput('');
 
     let convId = activeId;
     if (!convId) {
-      convId = createConversation(selectedModel);
+      convId = createConversation(activeModel);
     }
 
     const userMsg: ChatMessage = {
@@ -520,6 +514,48 @@ export function InputArea() {
       });
       abortRef.current = null;
 
+      // Handle voice output if this turn originated from voice or auto-speak
+      const wasVoice = wasVoiceInputRef.current;
+      wasVoiceInputRef.current = false;
+      if (accumulatedContent && wasVoice) {
+        try {
+          setIsSpeaking(true);
+          const blob = await synthesizeSpeech(accumulatedContent);
+          const audioUrl = URL.createObjectURL(blob);
+          const audio = new Audio(audioUrl);
+          activeAudioRef.current = audio;
+          audio.onended = () => {
+            if (activeAudioRef.current === audio) {
+              activeAudioRef.current = null;
+              setIsSpeaking(false);
+            }
+          };
+          audio.onerror = () => {
+            if (activeAudioRef.current === audio) {
+              activeAudioRef.current = null;
+              setIsSpeaking(false);
+            }
+          };
+          await audio.play().catch(() => {
+            setIsSpeaking(false);
+          });
+        } catch {
+          if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try {
+              setIsSpeaking(true);
+              const utterance = new SpeechSynthesisUtterance(accumulatedContent.slice(0, 500));
+              utterance.onend = () => setIsSpeaking(false);
+              utterance.onerror = () => setIsSpeaking(false);
+              window.speechSynthesis.speak(utterance);
+            } catch {
+              setIsSpeaking(false);
+            }
+          } else {
+            setIsSpeaking(false);
+          }
+        }
+      }
+
       // Research path updates session counters optimistically from the
       // `done` event's usage payload — re-fetching here would overwrite
       // it with a potentially stale snapshot if the server's research
@@ -543,7 +579,62 @@ export function InputArea() {
     deepResearch,
     temperature,
     maxTokens,
+    setIsSpeaking,
   ]);
+
+  const handleMicClick = useCallback(async () => {
+    if (speechState === 'recording') {
+      try {
+        const text = await stopRecording();
+        if (text && text.trim()) {
+          const cleanText = text.trim();
+          wasVoiceInputRef.current = true;
+          setInput('');
+          await sendMessage(cleanText);
+        }
+      } catch {
+        // Error is captured in useSpeech
+      }
+    } else {
+      setIsSpeaking(false);
+      if (activeAudioRef.current) {
+        activeAudioRef.current.pause();
+        activeAudioRef.current = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {}
+      }
+      await startRecording();
+    }
+  }, [speechState, startRecording, stopRecording, sendMessage, setIsSpeaking]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 200) + 'px';
+  }, [input]);
+
+  const stopStreaming = useCallback(() => {
+    abortRef.current?.abort();
+    setIsSpeaking(false);
+    if (activeAudioRef.current) {
+      activeAudioRef.current.pause();
+      activeAudioRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    resetStream();
+  }, [resetStream, setIsSpeaking]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -554,6 +645,20 @@ export function InputArea() {
 
   return (
     <div className="px-4 pb-4 pt-2" style={{ maxWidth: 'var(--chat-max-width)', margin: '0 auto', width: '100%' }}>
+      <StatusBar
+        speechState={speechState}
+        speechError={speechError}
+        onStopAudio={() => {
+          setIsSpeaking(false);
+          if (activeAudioRef.current) {
+            activeAudioRef.current.pause();
+            activeAudioRef.current = null;
+          }
+          if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+            try { window.speechSynthesis.cancel(); } catch {}
+          }
+        }}
+      />
       <div className="mb-2 flex flex-col gap-1">
         <div className="flex items-center gap-2">
           <button
@@ -599,7 +704,13 @@ export function InputArea() {
           value={input}
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder={selectedModel ? 'Message OpenJarvis...' : 'Pick a model first (⌘K)...'}
+          placeholder={
+            modelsLoading
+              ? 'Connecting to Pluton...'
+              : selectedModel || models.length > 0
+                ? 'Message Pluton...'
+                : 'Pick a model first (⌘K)...'
+          }
           rows={1}
           className="flex-1 bg-transparent outline-none resize-none text-sm leading-relaxed"
           style={{ color: 'var(--color-text)', maxHeight: '200px' }}
@@ -623,9 +734,14 @@ export function InputArea() {
               reason={micReason}
             />
             <button
-              onClick={sendMessage}
-              disabled={streamState.isStreaming || !input.trim() || modelLoading || !selectedModel}
-              title={selectedModel ? 'Send message' : 'Pick a model first (⌘K)'}
+              onClick={() => sendMessage()}
+              disabled={
+                streamState.isStreaming ||
+                !input.trim() ||
+                modelLoading ||
+                (!selectedModel && models.length === 0)
+              }
+              title={selectedModel || models.length > 0 ? 'Send message' : 'Pick a model first (⌘K)'}
               className="p-2 rounded-xl transition-colors shrink-0 cursor-pointer disabled:opacity-30 disabled:cursor-default"
               style={{
                 background: input.trim() ? 'var(--color-accent)' : 'var(--color-bg-tertiary)',

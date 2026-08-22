@@ -12,6 +12,10 @@ class MemoryStorage {
   setItem(key: string, value: string): void {
     this.store.set(key, String(value));
   }
+
+  removeItem(key: string): void {
+    this.store.delete(key);
+  }
 }
 
 const model = (id: string): ModelInfo => ({
@@ -60,5 +64,28 @@ describe('setModels', () => {
     ]);
 
     expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
+  });
+
+  it('persists selectedModel in localStorage and survives store reloads', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('qwen3.5:4b');
+    expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
+
+    vi.resetModules();
+    const reloaded = await import('./store');
+    expect(reloaded.useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
+  });
+
+  it('survives createConversation without clearing selectedModel', async () => {
+    const { useAppStore } = await import('./store');
+    useAppStore.getState().setSelectedModel('qwen3.5:4b');
+
+    useAppStore.getState().createConversation();
+
+    expect(useAppStore.getState().selectedModel).toBe('qwen3.5:4b');
+    const activeId = useAppStore.getState().activeId;
+    expect(activeId).toBeTruthy();
+    const conv = useAppStore.getState().conversations.find((c) => c.id === activeId);
+    expect(conv?.model).toBe('qwen3.5:4b');
   });
 });

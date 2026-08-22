@@ -17,6 +17,7 @@ from openjarvis.engine._base import (
     InferenceEngine,
     estimate_prompt_tokens,
     messages_to_dicts,
+    safe_int,
 )
 from openjarvis.engine._http_async import (
     STREAM_TRANSPORT_ERRORS,
@@ -191,13 +192,17 @@ class OllamaEngine(AsyncHTTPEngineMixin, InferenceEngine):
         # We report both so downstream can use the right one:
         #   prompt_tokens        → full size (what cloud would charge)
         #   prompt_tokens_evaluated → actual compute (with KV cache)
-        reported_prompt = data.get("prompt_eval_count", 0)
+        reported_prompt = safe_int(data.get("prompt_eval_count"))
         estimated_prompt = estimate_prompt_tokens(messages)
-        prompt_tokens = max(reported_prompt, estimated_prompt)
-        prompt_tokens_evaluated = (
-            reported_prompt if reported_prompt > 0 else prompt_tokens
-        )
-        completion_tokens = data.get("eval_count", 0)
+        if reported_prompt is not None:
+            prompt_tokens = max(reported_prompt, estimated_prompt)
+            prompt_tokens_evaluated = (
+                reported_prompt if reported_prompt > 0 else prompt_tokens
+            )
+        else:
+            prompt_tokens = estimated_prompt
+            prompt_tokens_evaluated = estimated_prompt
+        completion_tokens = safe_int(data.get("eval_count"), 0) or 0
         content = data.get("message", {}).get("content", "")
         result: Dict[str, Any] = {
             "content": content,

@@ -137,3 +137,71 @@ def test_health_no_backend():
     assert response.status_code == 200
     data = response.json()
     assert data["available"] is False
+
+
+def test_synthesize_endpoint():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openjarvis.server.api_routes import speech_router
+    from openjarvis.speech.tts import TTSResult
+
+    mock_tts = MagicMock()
+    mock_tts.backend_id = "mock_tts"
+    mock_tts.health.return_value = True
+    mock_tts.synthesize.return_value = TTSResult(
+        audio=b"RIFFmockwavdata",
+        format="wav",
+        duration_seconds=1.2,
+        voice_id="default",
+    )
+
+    app = FastAPI()
+    app.state.tts_backend = mock_tts
+    app.include_router(speech_router)
+    client = TestClient(app)
+
+    response = client.post("/v1/speech/synthesize", json={"text": "Hello world", "output_format": "wav"})
+    assert response.status_code == 200
+    assert response.content == b"RIFFmockwavdata"
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.headers["x-duration-seconds"] == "1.2"
+
+
+def test_synthesize_empty_text():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openjarvis.server.api_routes import speech_router
+
+    app = FastAPI()
+    app.state.tts_backend = MagicMock()
+    app.include_router(speech_router)
+    client = TestClient(app)
+
+    response = client.post("/v1/speech/synthesize", json={"text": "   "})
+    assert response.status_code == 400
+
+
+def test_tts_health_and_voices():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from openjarvis.server.api_routes import speech_router
+
+    mock_tts = MagicMock()
+    mock_tts.backend_id = "mock_tts"
+    mock_tts.health.return_value = True
+    mock_tts.available_voices.return_value = ["voice1", "voice2"]
+
+    app = FastAPI()
+    app.state.tts_backend = mock_tts
+    app.include_router(speech_router)
+    client = TestClient(app)
+
+    h_res = client.get("/v1/speech/tts/health")
+    assert h_res.status_code == 200
+    assert h_res.json()["available"] is True
+    assert h_res.json()["backend"] == "mock_tts"
+
+    v_res = client.get("/v1/speech/tts/voices")
+    assert v_res.status_code == 200
+    assert v_res.json()["voices"] == ["voice1", "voice2"]
+

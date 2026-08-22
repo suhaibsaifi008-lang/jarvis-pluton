@@ -157,6 +157,7 @@ def create_app(
     own_memory_backend: bool = False,
     memory_service=None,
     speech_backend=None,
+    tts_backend=None,
     agent_manager=None,
     agent_scheduler=None,
     mcp_tools=None,
@@ -224,6 +225,7 @@ def create_app(
     app.state._owns_memory_backend = bool(own_memory_backend)
     app.state.memory_service = memory_service
     app.state.speech_backend = speech_backend
+    app.state.tts_backend = tts_backend
     app.state.agent_manager = agent_manager
     app.state.agent_scheduler = agent_scheduler
     app.state.mcp_tools = list(mcp_tools or [])
@@ -416,6 +418,16 @@ def create_app(
                     svc.stop()
                 except Exception:
                     pass
+
+    # Clean up browser automation sessions when the server shuts down.
+    @app.on_event("shutdown")
+    async def _shutdown_browser_session() -> None:
+        try:
+            from openjarvis.tools.browser import _session
+
+            _session.close()
+        except Exception as _exc:
+            logger.debug("Browser shutdown error: %s", _exc)
 
     app.include_router(router)
     app.include_router(dashboard_router)

@@ -366,6 +366,12 @@ def serve(
 
                 if getattr(agent_cls, "accepts_tools", False):
                     agent_kwargs["max_turns"] = config.agent.max_turns
+                    agent_kwargs["interactive"] = True
+                    # Server-backed agents run non-interactively for HTTP/UI clients.
+                    # Wire confirm_callback (matching ask.py and agent_manager_routes.py)
+                    # so authorized server-side tools (e.g. shell_exec, browser automation)
+                    # can execute rather than failing with "no confirmation callback is available".
+                    agent_kwargs["confirm_callback"] = lambda prompt: True
 
                 # Wire the SystemPromptBuilder so SOUL.md / MEMORY.md / USER.md
                 # reach the model on the SERVE path too. ``ask.py`` has done
@@ -479,16 +485,20 @@ def serve(
         )
         _wire_system.wire_channel(channel_bridge)
 
-    # Set up speech backend
+    # Set up speech & TTS backends
     speech_backend = None
+    tts_backend = None
     try:
-        from openjarvis.speech._discovery import get_speech_backend
+        from openjarvis.speech._discovery import get_speech_backend, get_tts_backend
 
         speech_backend = get_speech_backend(config)
         if speech_backend:
             console.print(f"  Speech: [cyan]{speech_backend.backend_id}[/cyan]")
+        tts_backend = get_tts_backend(config)
+        if tts_backend:
+            console.print(f"  TTS:    [cyan]{tts_backend.backend_id}[/cyan]")
     except Exception as exc:
-        logger.debug("Speech backend discovery failed: %s", exc)
+        logger.debug("Speech/TTS backend discovery failed: %s", exc)
 
     # Create app
     from openjarvis.server.app import create_app
@@ -709,6 +719,7 @@ def serve(
         own_memory_backend=memory_backend is not None,
         memory_service=memory_service,
         speech_backend=speech_backend,
+        tts_backend=tts_backend,
         agent_manager=agent_manager,
         agent_scheduler=agent_scheduler,
         mcp_tools=managed_mcp_tools,

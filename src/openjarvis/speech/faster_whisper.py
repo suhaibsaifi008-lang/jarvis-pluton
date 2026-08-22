@@ -87,11 +87,28 @@ class FasterWhisperBackend(SpeechBackend):
                 )
                 raise ImportError(self._last_error)
             compute_type = self._resolve_compute_type()
-            self._model = WhisperModel(
-                self._model_size,
-                device=self._device,
-                compute_type=compute_type,
-            )
+            try:
+                self._model = WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=compute_type,
+                )
+            except Exception as exc:
+                if self._device != "cpu":
+                    logger.warning(
+                        "Failed to initialize faster-whisper on device=%r: %s. Falling back to cpu.",
+                        self._device,
+                        exc,
+                    )
+                    self._device = "cpu"
+                    self._compute_type = "int8"
+                    self._model = WhisperModel(
+                        self._model_size,
+                        device="cpu",
+                        compute_type="int8",
+                    )
+                else:
+                    raise
         self._last_error = None
         return self._model
 
@@ -108,20 +125,40 @@ class FasterWhisperBackend(SpeechBackend):
 
             # Write audio to a temp file (faster-whisper needs a file path).
             # delete=False + manual unlink: on Windows an open
-            # NamedTemporaryFile holds an exclusive handle, so PyAV's reopen
-            # of tmp.name inside model.transcribe() fails with EACCES.
-            suffix = f".{format}" if not format.startswith(".") else format
-            tmp = tempfile.NamedTemporaryFile(suffix=suffix, delete=False)
-            try:
-                with tmp:
-                    tmp.write(audio)
+            # NamedTemporaryFile cannot be read by another handle
+            # (faster-whisper's C++ binding opens it separately).
+            suffix = f".{format}" if format else ".wav"
+            with tempfile.NamedTemporaryFile(
+                suffix=suffix, delete=False
+            ) as tmp:
+                tmp.write(audio)
+                tmp.flush()
 
-                kwargs = {}
+            try:
+                kwargs: dict = {}
                 if language:
                     kwargs["language"] = language
 
-                segments_iter, info = model.transcribe(tmp.name, **kwargs)
-                segments_list = list(segments_iter)
+                try:
+                    segments_iter, info = model.transcribe(tmp.name, **kwargs)
+                    segments_list = list(segments_iter)
+                except RuntimeError as run_err:
+                    if "cublas" in str(run_err).lower() or "cuda" in str(run_err).lower():
+                        logger.warning(
+                            "faster-whisper CUDA execution failed (%s), reloading model on CPU...",
+                            run_err,
+                        )
+                        self._device = "cpu"
+                        self._compute_type = "int8"
+                        self._model = WhisperModel(
+                            self._model_size,
+                            device="cpu",
+                            compute_type="int8",
+                        )
+                        segments_iter, info = self._model.transcribe(tmp.name, **kwargs)
+                        segments_list = list(segments_iter)
+                    else:
+                        raise
             finally:
                 try:
                     os.unlink(tmp.name)

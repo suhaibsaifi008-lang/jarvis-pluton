@@ -17,6 +17,7 @@ from openjarvis.core.config import load_config
 from openjarvis.core.events import EventBus, EventType
 from openjarvis.core.types import Conversation, Message, Role, ToolResult
 from openjarvis.engine._stubs import InferenceEngine
+from openjarvis.prompt.builder import MANDATORY_AGENT_GROUNDING_INSTRUCTIONS
 
 
 @dataclass(slots=True)
@@ -178,6 +179,7 @@ class BaseAgent(ABC):
                 effective_system_prompt = cfg.agent.default_system_prompt or None
             except Exception:
                 effective_system_prompt = None
+
         if effective_system_prompt:
             context_system_text = "\n\n".join(
                 message.text

@@ -132,15 +132,50 @@ export function ChatArea() {
             <h2 className="text-xl font-semibold mb-2" style={{ color: 'var(--color-text)' }}>
               {getGreeting()}
             </h2>
-            <p className="text-sm text-center max-w-sm mb-6" style={{ color: 'var(--color-text-secondary)' }}>
-              Ask anything. Your AI runs locally — private, fast, and always available.
+            <p className="text-sm text-center max-w-sm mb-1" style={{ color: 'var(--color-text-secondary)' }}>
+              I'm Pluton, your AI assistant. I can browse the web, control your computer, and answer questions.
+            </p>
+            <p className="text-xs text-center max-w-sm mb-6" style={{ color: 'var(--color-text-tertiary)' }}>
+              Click 🎤 to speak or type below
             </p>
 
             {/* Quick action hints */}
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-2 justify-center max-w-md">
+              <button
+                onClick={() => {
+                  const input = document.querySelector<HTMLTextAreaElement>('textarea');
+                  if (input) { input.value = 'What is the capital of Japan?'; input.dispatchEvent(new Event('input', { bubbles: true })); input.focus(); }
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  border: '1px solid var(--color-border)',
+                  color: 'var(--color-text-secondary)',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
+                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
+              >
+                💬 Ask a question
+              </button>
+              <button
+                onClick={() => {
+                  const input = document.querySelector<HTMLTextAreaElement>('textarea');
+                  if (input) { input.value = 'Open YouTube and search for Minecraft'; input.dispatchEvent(new Event('input', { bubbles: true })); input.focus(); }
+                }}
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors"
+                style={{
+                  background: 'var(--color-bg-secondary)',
+                  border: '1px solid var(--color-border)',
+                  color: 'var(--color-text-secondary)',
+                }}
+                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
+                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
+              >
+                🌐 Browse the web
+              </button>
               <button
                 onClick={() => navigate('/data-sources')}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
+                className="flex items-center gap-2 px-3 py-2 rounded-lg text-xs cursor-pointer transition-colors"
                 style={{
                   background: 'var(--color-bg-secondary)',
                   border: '1px solid var(--color-border)',
@@ -151,20 +186,6 @@ export function ChatArea() {
               >
                 <Database size={14} style={{ color: 'var(--color-accent)' }} />
                 Connect Data Sources
-              </button>
-              <button
-                onClick={() => { navigate('/data-sources'); setTimeout(() => window.dispatchEvent(new CustomEvent('switch-tab', { detail: 'messaging' })), 100); }}
-                className="flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs cursor-pointer transition-colors"
-                style={{
-                  background: 'var(--color-bg-secondary)',
-                  border: '1px solid var(--color-border)',
-                  color: 'var(--color-text-secondary)',
-                }}
-                onMouseEnter={(e) => (e.currentTarget.style.borderColor = 'var(--color-accent)')}
-                onMouseLeave={(e) => (e.currentTarget.style.borderColor = 'var(--color-border)')}
-              >
-                <MessageSquare size={14} style={{ color: 'var(--color-accent)' }} />
-                Set Up Messaging Channels
               </button>
             </div>
           </div>

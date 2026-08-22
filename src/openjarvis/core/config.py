@@ -1080,6 +1080,7 @@ class BrowserConfig:
     timeout_ms: int = 30000
     viewport_width: int = 1280
     viewport_height: int = 720
+    mute_audio: bool = True
 
 
 @dataclass(slots=True)
@@ -1105,10 +1106,10 @@ class AgentConfig:
     context_from_memory: bool = True  # inject relevant memory context into prompts
     default_system_prompt: str = (
         "You are OpenJarvis, a helpful AI assistant running locally on the "
-        "user's own hardware. You are not a cloud service, and you are not "
-        "Claude, ChatGPT, Gemini, or any other branded assistant. If asked "
-        "who or what you are, identify yourself as OpenJarvis. Respond "
-        "helpfully, concisely, and accurately."
+        "user's own hardware with tools. Respond helpfully, concisely, and accurately. "
+        "When using tools, only perform the actions requested by the user and do not invent extra unrequested steps. "
+        "Base all statements about executed actions strictly on actual tool results. "
+        "Never claim to have performed an action, opened a link, or modified a resource unless verified by a successful tool result."
     )
 
     # Backward-compat property for old field name
@@ -1562,6 +1563,10 @@ class SpeechConfig:
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
     compute_type: str = "float16"  # "float16", "int8", "float32"
+    tts_backend: str = "auto"  # "auto", "cartesia", "kokoro", "openai_tts", "system"
+    tts_voice: str = ""
+    tts_speed: float = 1.0
+    tts_auto_speak: bool = False
 
 
 @dataclass(slots=True)

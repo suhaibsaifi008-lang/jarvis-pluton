@@ -16,6 +16,7 @@ from openjarvis.engine._base import (
     InferenceEngine,
     estimate_prompt_tokens,
     messages_to_dicts,
+    safe_int,
 )
 from openjarvis.engine._http_async import (
     STREAM_TRANSPORT_ERRORS,
@@ -141,46 +142,91 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
         data = resp.json()
         choices = data.get("choices", [])
         if not choices:
+            raw_usage = data.get("usage")
+            usage_dict = raw_usage if isinstance(raw_usage, dict) else {}
             return {
                 "content": "",
-                "usage": data.get("usage", {}),
+                "usage": {
+                    "prompt_tokens": safe_int(usage_dict.get("prompt_tokens"), 0) or 0,
+                    "completion_tokens": safe_int(usage_dict.get("completion_tokens"), 0) or 0,
+                    "total_tokens": safe_int(usage_dict.get("total_tokens"), 0) or 0,
+                },
                 "model": data.get("model", model),
                 "finish_reason": "error",
             }
         choice = choices[0]
-        usage = data.get("usage", {})
+        raw_usage = data.get("usage")
+        usage_dict = raw_usage if isinstance(raw_usage, dict) else {}
+
+        # Safely extract reported token counts (handling missing, None, negative, or malformed values)
+        reported_prompt = safe_int(usage_dict.get("prompt_tokens"))
+        reported_completion = safe_int(usage_dict.get("completion_tokens"))
+        reported_total = safe_int(usage_dict.get("total_tokens"))
+
         # Ensure prompt_tokens reflects the full prompt size (including
         # system prompt and all conversation history).
         # OpenAI-compat APIs (vLLM, SGLang) report full counts — KV
         # caching is transparent, so evaluated == full.
-        reported_prompt = usage.get("prompt_tokens", 0)
         estimated_prompt = estimate_prompt_tokens(messages)
-        prompt_tokens = max(reported_prompt, estimated_prompt)
-        completion_tokens = usage.get("completion_tokens", 0)
+        if reported_prompt is not None:
+            prompt_tokens = max(reported_prompt, estimated_prompt)
+            prompt_tokens_evaluated = reported_prompt
+        else:
+            prompt_tokens = estimated_prompt
+            prompt_tokens_evaluated = estimated_prompt
+
+        completion_tokens = reported_completion if reported_completion is not None else 0
+        total_tokens = (
+            reported_total
+            if reported_total is not None
+            else (prompt_tokens + completion_tokens)
+        )
+
         routed_via = resp.headers.get("x-routed-via") or data.get("_routed_via")
         result: Dict[str, Any] = {
-            "content": choice["message"].get("content") or "",
+            "content": (
+                choice.get("message", {}).get("content") or ""
+                if isinstance(choice, dict) and isinstance(choice.get("message"), dict)
+                else ""
+            ),
             "usage": {
                 "prompt_tokens": prompt_tokens,
-                "prompt_tokens_evaluated": reported_prompt or prompt_tokens,
+                "prompt_tokens_evaluated": prompt_tokens_evaluated,
                 "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
+                "total_tokens": total_tokens,
             },
             "model": data.get("model", model),
-            "finish_reason": choice.get("finish_reason", "stop"),
+            "finish_reason": (
+                choice.get("finish_reason", "stop")
+                if isinstance(choice, dict) and choice.get("finish_reason") is not None
+                else "stop"
+            ),
         }
         if routed_via:
             result["routed_via"] = routed_via
         # Extract tool calls if present
-        raw_tool_calls = choice["message"].get("tool_calls", [])
-        if raw_tool_calls:
+        raw_tool_calls = (
+            choice.get("message", {}).get("tool_calls", [])
+            if isinstance(choice, dict) and isinstance(choice.get("message"), dict)
+            else []
+        )
+        if raw_tool_calls and isinstance(raw_tool_calls, list):
             result["tool_calls"] = [
                 {
-                    "id": tc.get("id", ""),
-                    "name": tc.get("function", {}).get("name", ""),
-                    "arguments": tc.get("function", {}).get("arguments", "{}"),
+                    "id": tc.get("id", "") if isinstance(tc, dict) else "",
+                    "name": (
+                        tc.get("function", {}).get("name", "")
+                        if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+                        else ""
+                    ),
+                    "arguments": (
+                        tc.get("function", {}).get("arguments", "{}")
+                        if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+                        else "{}"
+                    ),
                 }
                 for tc in raw_tool_calls
+                if isinstance(tc, dict)
             ]
         return result
 
@@ -293,16 +339,31 @@ class _OpenAICompatibleEngine(AsyncHTTPEngineMixin, InferenceEngine):
                     choice = chunk.get("choices", [{}])[0]
                     delta = choice.get("delta", {})
                     finish = choice.get("finish_reason")
+                    raw_usage = chunk.get("usage")
+                    norm_usage = None
+                    if isinstance(raw_usage, dict):
+                        norm_prompt = safe_int(raw_usage.get("prompt_tokens"))
+                        norm_completion = safe_int(raw_usage.get("completion_tokens"))
+                        norm_total = safe_int(raw_usage.get("total_tokens"))
+                        norm_usage = {
+                            "prompt_tokens": norm_prompt if norm_prompt is not None else 0,
+                            "completion_tokens": norm_completion if norm_completion is not None else 0,
+                            "total_tokens": (
+                                norm_total
+                                if norm_total is not None
+                                else ((norm_prompt or 0) + (norm_completion or 0))
+                            ),
+                        }
+
                     content = delta.get("content")
                     tool_calls = delta.get("tool_calls")
-                    usage = chunk.get("usage")
 
-                    if content or tool_calls or finish or usage:
+                    if content or tool_calls or finish or norm_usage:
                         yield StreamChunk(
                             content=content,
                             tool_calls=tool_calls,
                             finish_reason=finish,
-                            usage=usage,
+                            usage=norm_usage,
                         )
         except STREAM_TRANSPORT_ERRORS as exc:
             # See ``stream``: transport failures (incl. a mid-stream server

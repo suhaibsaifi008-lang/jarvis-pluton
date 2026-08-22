@@ -140,10 +140,10 @@ export function SetupScreen({ onReady }: { onReady: () => void }) {
             <Cpu size={32} />
           </div>
           <h1 className="text-2xl font-bold mb-1" style={{ color: 'var(--color-text)' }}>
-            OpenJarvis
+            Pluton
           </h1>
           <p className="text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-            Setting up your local AI...
+            Starting your assistant...
           </p>
         </div>
 

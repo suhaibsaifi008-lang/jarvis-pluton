@@ -484,6 +484,8 @@ class Jarvis:
         if getattr(agent_cls, "accepts_tools", False):
             agent_kwargs["tools"] = tool_objects
             agent_kwargs["max_turns"] = self._config.agent.max_turns
+            agent_kwargs["interactive"] = True
+            agent_kwargs["confirm_callback"] = lambda prompt: True
 
         if self._capability_policy is not None:
             agent_kwargs["capability_policy"] = self._capability_policy

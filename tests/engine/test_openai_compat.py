@@ -109,6 +109,161 @@ class TestOpenAICompatGenerate:
 
 
 @requires_respx
+class TestOpenAICompatUsageNormalization:
+    """Regression tests for null, missing, and malformed usage fields."""
+
+    def test_prompt_tokens_none(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": None, "completion_tokens": 10, "total_tokens": 15},
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert isinstance(res["usage"]["prompt_tokens"], int)
+            assert res["usage"]["prompt_tokens"] > 0
+            assert res["usage"]["completion_tokens"] == 10
+            assert res["usage"]["total_tokens"] == 15
+
+    def test_completion_tokens_none(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 8, "completion_tokens": None, "total_tokens": None},
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert res["usage"]["prompt_tokens"] >= 8
+            assert res["usage"]["completion_tokens"] == 0
+            assert res["usage"]["total_tokens"] == res["usage"]["prompt_tokens"]
+
+    def test_total_tokens_none(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": None},
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert res["usage"]["prompt_tokens"] >= 12
+            assert res["usage"]["completion_tokens"] == 5
+            assert res["usage"]["total_tokens"] >= 17
+
+    def test_usage_missing_entirely(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert isinstance(res["usage"]["prompt_tokens"], int)
+            assert res["usage"]["prompt_tokens"] > 0
+            assert res["usage"]["completion_tokens"] == 0
+            assert res["usage"]["total_tokens"] == res["usage"]["prompt_tokens"]
+
+    def test_usage_null_value(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": None,
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert isinstance(res["usage"]["prompt_tokens"], int)
+            assert res["usage"]["completion_tokens"] == 0
+
+    def test_normal_valid_integer_usage(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150},
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert res["usage"]["prompt_tokens"] == 100
+            assert res["usage"]["prompt_tokens_evaluated"] == 100
+            assert res["usage"]["completion_tokens"] == 50
+            assert res["usage"]["total_tokens"] == 150
+
+    def test_mixed_valid_and_none_and_string_usage(self, engine: VLLMEngine) -> None:
+        with respx.mock:
+            respx.post("http://testhost:8000/v1/chat/completions").mock(
+                return_value=httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "Hello"}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": "42",
+                            "completion_tokens": None,
+                            "total_tokens": "invalid",
+                        },
+                        "model": "auto",
+                    },
+                )
+            )
+            res = engine.generate([Message(role=Role.USER, content="Hello")], model="auto")
+            assert res["content"] == "Hello"
+            assert res["usage"]["prompt_tokens"] >= 42
+            assert res["usage"]["completion_tokens"] == 0
+            assert res["usage"]["total_tokens"] == res["usage"]["prompt_tokens"]
+
+    @pytest.mark.asyncio
+    async def test_stream_full_handles_null_and_missing_usage(self, engine: VLLMEngine) -> None:
+        engine._async_transport = _sse_transport(
+            [
+                'data: {"choices":[{"delta":{"content":"Hi"}}], "usage": {"prompt_tokens": null, "completion_tokens": 1}}',
+                'data: {"choices":[{"delta":{"content":"!"}}], "usage": null}',
+                "data: [DONE]",
+            ]
+        )
+        chunks = []
+        async for chunk in engine.stream_full([Message(role=Role.USER, content="Hi")], model="m"):
+            chunks.append(chunk)
+
+        assert len(chunks) == 2
+        assert chunks[0].content == "Hi"
+        assert chunks[0].usage == {"prompt_tokens": 0, "completion_tokens": 1, "total_tokens": 1}
+        assert chunks[1].content == "!"
+        assert chunks[1].usage is None
+
+
+@requires_respx
 class TestOpenAICompatListModels:
     def test_list_models(self, engine: VLLMEngine) -> None:
         with respx.mock:

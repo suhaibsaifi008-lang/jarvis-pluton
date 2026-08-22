@@ -8,7 +8,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
@@ -49,6 +49,13 @@ class FeedbackScoreRequest(BaseModel):
     trace_id: str
     score: float
     source: str = "api"
+
+
+class TTSSynthesizeRequest(BaseModel):
+    text: str
+    voice_id: Optional[str] = ""
+    speed: Optional[float] = 1.0
+    output_format: Optional[str] = "mp3"
 
 
 class OptimizeRunRequest(BaseModel):
@@ -945,6 +952,104 @@ async def speech_health(request: Request):
         "backend": backend.backend_id,
         **({"reason": reason} if reason else {}),
     }
+
+
+@speech_router.post("/synthesize")
+async def synthesize_speech(req: TTSSynthesizeRequest, request: Request):
+    """Synthesize text to speech audio bytes."""
+    clean_text = req.text.strip()
+    if not clean_text:
+        raise HTTPException(status_code=400, detail="Missing or empty 'text' field")
+
+    backend = getattr(request.app.state, "tts_backend", None)
+    if backend is None:
+        config = getattr(request.app.state, "config", None)
+        if config is not None:
+            from openjarvis.speech._discovery import get_tts_backend
+
+            backend = get_tts_backend(config)
+            if backend is not None:
+                request.app.state.tts_backend = backend
+
+    if backend is None:
+        raise HTTPException(status_code=501, detail="TTS backend not configured")
+
+    try:
+        result = await asyncio.to_thread(
+            backend.synthesize,
+            clean_text,
+            voice_id=req.voice_id or "",
+            speed=req.speed or 1.0,
+            output_format=req.output_format or "mp3",
+        )
+    except Exception as exc:
+        logger.exception("TTS synthesis failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"TTS synthesis failed: {exc}",
+        ) from exc
+
+    fmt = result.format or req.output_format or "mp3"
+    media_type = "audio/mpeg" if fmt == "mp3" else f"audio/{fmt}"
+    return Response(
+        content=result.audio,
+        media_type=media_type,
+        headers={
+            "X-Duration-Seconds": str(result.duration_seconds),
+            "X-Voice-ID": result.voice_id,
+        },
+    )
+
+
+@speech_router.get("/tts/health")
+async def tts_health(request: Request):
+    """Check if a TTS backend is available."""
+    backend = getattr(request.app.state, "tts_backend", None)
+    if backend is None:
+        config = getattr(request.app.state, "config", None)
+        if config is not None:
+            from openjarvis.speech._discovery import get_tts_backend
+
+            backend = get_tts_backend(config)
+            if backend is not None:
+                request.app.state.tts_backend = backend
+
+    if backend is None:
+        return {"available": False, "reason": "No TTS backend configured"}
+
+    try:
+        available = backend.health()
+        reason = None
+    except Exception as exc:
+        logger.exception("TTS health check failed")
+        available = False
+        reason = str(exc)
+
+    return {
+        "available": available,
+        "backend": backend.backend_id,
+        **({"reason": reason} if reason else {}),
+    }
+
+
+@speech_router.get("/tts/voices")
+async def tts_voices(request: Request):
+    """Get available TTS voices."""
+    backend = getattr(request.app.state, "tts_backend", None)
+    if backend is None:
+        config = getattr(request.app.state, "config", None)
+        if config is not None:
+            from openjarvis.speech._discovery import get_tts_backend
+
+            backend = get_tts_backend(config)
+            if backend is not None:
+                request.app.state.tts_backend = backend
+
+    if backend is None:
+        return {"voices": [], "backend": "none"}
+
+    voices = backend.available_voices() if hasattr(backend, "available_voices") else []
+    return {"voices": voices, "backend": backend.backend_id}
 
 
 # ---- Feedback routes ----

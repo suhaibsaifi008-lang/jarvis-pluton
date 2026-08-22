@@ -657,6 +657,13 @@ def _print_profile(
         "(overrides config). Pass 'none' to disable all persona files."
     ),
 )
+@click.option(
+    "--voice",
+    "voice_mode",
+    is_flag=True,
+    default=False,
+    help="Enable automatic voice response (TTS).",
+)
 @click.pass_context
 def ask(
     ctx: click.Context,
@@ -676,6 +683,7 @@ def ask(
     persona_name: str | None,
     image_paths: tuple[str, ...] = (),
     capture_screen: bool = False,
+    voice_mode: bool = False,
 ) -> None:
     """Ask Jarvis a question."""
     quiet = (ctx.obj or {}).get("quiet", False) or output_json
@@ -924,6 +932,21 @@ def ask(
             )
         else:
             click.echo(result.content)
+
+        if (voice_mode or getattr(config.speech, "tts_auto_speak", False)) and not output_json:
+            try:
+                from openjarvis.speech._discovery import get_tts_backend
+
+                tts_backend = get_tts_backend(config)
+                if tts_backend and result.content:
+                    from openjarvis.speech.session import VoiceSession
+
+                    v_session = VoiceSession(config=config, tts_backend=tts_backend)
+                    tts_res = tts_backend.synthesize(result.content)
+                    if tts_res and tts_res.audio:
+                        v_session.play_audio(tts_res.audio, format=tts_res.format)
+            except Exception as tts_err:
+                logger.debug("TTS playback skipped or failed: %s", tts_err)
 
         if enable_profile:
             _print_profile(

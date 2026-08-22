@@ -17,6 +17,7 @@ from openjarvis.engine._base import (
     InferenceEngine,
     estimate_prompt_tokens,
     messages_to_dicts,
+    safe_int,
 )
 from openjarvis.engine._stubs import StreamChunk
 
@@ -89,24 +90,31 @@ class NIMEngine(InferenceEngine):
             ) from exc
         data = resp.json()
         choices = data.get("choices", [])
+        raw_usage = data.get("usage", {})
         if not choices:
             return {
                 "content": "",
-                "usage": data.get("usage", {}),
+                "usage": {
+                    "prompt_tokens": safe_int(raw_usage.get("prompt_tokens"), 0),
+                    "prompt_tokens_evaluated": safe_int(raw_usage.get("prompt_tokens"), 0),
+                    "completion_tokens": safe_int(raw_usage.get("completion_tokens"), 0),
+                    "total_tokens": safe_int(raw_usage.get("total_tokens"), 0),
+                },
                 "model": data.get("model", model),
                 "finish_reason": "error",
             }
         choice = choices[0]
-        usage = data.get("usage", {})
-        reported_prompt = usage.get("prompt_tokens", 0)
+        reported_prompt = safe_int(raw_usage.get("prompt_tokens"))
+        reported_completion = safe_int(raw_usage.get("completion_tokens"), 0)
         estimated_prompt = estimate_prompt_tokens(messages)
-        prompt_tokens = max(reported_prompt, estimated_prompt)
-        completion_tokens = usage.get("completion_tokens", 0)
+        prompt_tokens = max(reported_prompt or 0, estimated_prompt)
+        prompt_tokens_evaluated = reported_prompt or prompt_tokens
+        completion_tokens = reported_completion
         result: Dict[str, Any] = {
             "content": choice["message"].get("content") or "",
             "usage": {
                 "prompt_tokens": prompt_tokens,
-                "prompt_tokens_evaluated": reported_prompt or prompt_tokens,
+                "prompt_tokens_evaluated": prompt_tokens_evaluated,
                 "completion_tokens": completion_tokens,
                 "total_tokens": prompt_tokens + completion_tokens,
             },

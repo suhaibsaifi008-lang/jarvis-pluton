@@ -221,7 +221,10 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
             )
             # Bump max_tokens when complexity suggests more than what
             # the client requested — never reduce below the request value.
-            if suggested > request_body.max_tokens:
+            current_max = request_body.max_tokens
+            if current_max is None or not isinstance(current_max, (int, float)) or current_max <= 0:
+                request_body.max_tokens = suggested
+            elif suggested > current_max:
                 request_body.max_tokens = suggested
         except Exception:
             logging.getLogger("openjarvis.server").debug(

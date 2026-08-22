@@ -9,6 +9,15 @@ from openjarvis.core.paths import get_config_dir
 
 PromptCacheSegment = Literal["frozen_prefix", "dynamic_suffix"]
 
+MANDATORY_AGENT_GROUNDING_INSTRUCTIONS = (
+    "MANDATORY EXECUTION & GROUNDING INVARIANTS:\n"
+    "1. You must execute ONLY the actions explicitly requested by the user in the current instruction. Do NOT invent or perform extra unrequested steps, follow-ups, or conveniences.\n"
+    "2. Previous conversation turns are context/history, NOT active commands. Do NOT execute a command from a past turn unless the user's current message explicitly asks to execute or continue it.\n"
+    "3. When using browser tools: performing a search (or navigating to a page) does NOT authorize clicking, opening, or playing any result. Do NOT click or open a search result or video unless the user explicitly requested to open or click it.\n"
+    "4. All tool calls must be directly justified by the active user request.\n"
+    "5. Ground all statements in actual tool results. NEVER claim to have opened, clicked, searched, modified, or completed an action unless verified by a successful ToolResult."
+)
+
 
 @dataclass(frozen=True, slots=True)
 class PromptSection:
@@ -180,6 +189,16 @@ class SystemPromptBuilder:
                     name="skill_examples",
                     content="## Skill Examples\n\n" + examples,
                     source="skill_few_shot_examples",
+                    cache_segment="frozen_prefix",
+                )
+            )
+        # Non-negotiable mandatory execution and grounding invariants
+        if "_SENTINEL" not in self._agent_template:
+            sections.append(
+                PromptSection(
+                    name="mandatory_invariants",
+                    content="## Mandatory Safety & Execution Invariants\n\n" + MANDATORY_AGENT_GROUNDING_INSTRUCTIONS,
+                    source="core_invariants",
                     cache_segment="frozen_prefix",
                 )
             )

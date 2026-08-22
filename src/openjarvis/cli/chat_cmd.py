@@ -42,6 +42,7 @@ def _read_input(prompt: str = "You> ") -> Optional[str]:
         "(overrides config). Pass 'none' to disable all persona files."
     ),
 )
+@click.option("--voice", is_flag=True, default=False, help="Enable automatic voice response (TTS).")
 def chat(
     engine_key: str | None,
     model_name: str | None,
@@ -49,6 +50,7 @@ def chat(
     tools: str | None,
     system_prompt: str | None,
     persona_name: str | None,
+    voice: bool = False,
 ) -> None:
     """Start an interactive multi-turn chat session.
 
@@ -342,6 +344,21 @@ def chat(
                 content,
                 source="cli.chat",
             )
+
+            if voice or getattr(config.speech, "tts_auto_speak", False):
+                try:
+                    from openjarvis.speech._discovery import get_tts_backend
+
+                    tts_backend = get_tts_backend(config)
+                    if tts_backend and content:
+                        from openjarvis.speech.session import VoiceSession
+
+                        v_session = VoiceSession(config=config, tts_backend=tts_backend)
+                        tts_res = tts_backend.synthesize(content)
+                        if tts_res and tts_res.audio:
+                            v_session.play_audio(tts_res.audio, format=tts_res.format)
+                except Exception as tts_err:
+                    logger.debug("TTS playback skipped or failed: %s", tts_err)
         except KeyboardInterrupt:
             console.print("\n[dim]Generation interrupted.[/dim]")
         except Exception as exc:

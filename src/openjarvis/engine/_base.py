@@ -119,6 +119,21 @@ def estimate_prompt_tokens(messages: Sequence[Message]) -> int:
     return max(1, total_chars // 4 + overhead)
 
 
+def safe_int(value: Any, default: int | None = None) -> int | None:
+    """Safely convert a value to a non-negative integer, returning default on failure.
+
+    Rejects booleans (since ``isinstance(True, int)`` is True in Python),
+    negative numbers, floats that don't convert cleanly, and non-numeric types.
+    """
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        val = int(value)
+        return val if val >= 0 else default
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
 __all__ = [
     "CONTEXT_LENGTH_MARKERS",
     "EngineConnectionError",
@@ -127,4 +142,5 @@ __all__ = [
     "estimate_prompt_tokens",
     "looks_like_context_length_error",
     "messages_to_dicts",
+    "safe_int",
 ]

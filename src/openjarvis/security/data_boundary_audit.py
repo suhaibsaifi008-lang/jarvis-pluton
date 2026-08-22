@@ -196,13 +196,20 @@ WEB_SEARCH_TOOLS = {"web_search", "search", "tavily_search"}
 BROWSER_TOOLS = {
     "browser",
     "browser_axtree",
+    "browser_back",
     "browser_click",
+    "browser_close",
     "browser_extract",
     "browser_navigate",
     "browser_open",
+    "browser_page",
+    "browser_press",
     "browser_screenshot",
+    "browser_scroll",
     "browser_search",
+    "browser_tabs",
     "browser_type",
+    "browser_wait",
     "web_browser",
 }
 GENERIC_NETWORK_TOOLS = {"http_request"}

@@ -1230,3 +1230,60 @@ class TestRegistryIntegration:
         assert "BrowserCloseTool" in __all__
         assert "BrowserScreenshotTool" in __all__
         assert "BrowserExtractTool" in __all__
+
+
+class TestBrowserLifecycle:
+    def test_browser_session_close_idempotent(self):
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession()
+        # Closing an uninitialized session should not raise
+        session.close()
+        session.close()
+        assert session._playwright is None
+        assert session._browser is None
+        assert session._context is None
+        assert session._page is None
+
+    def test_browser_session_close_with_active_mocks(self):
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession()
+        mock_p = MagicMock()
+        mock_b = MagicMock()
+        mock_c = MagicMock()
+        mock_page = MagicMock()
+        mock_page.is_closed.return_value = False
+        mock_c.pages = [mock_page]
+
+        session._playwright = mock_p
+        session._browser = mock_b
+        session._context = mock_c
+        session._page = mock_page
+
+        session.close()
+
+        assert mock_page.close.called
+        assert mock_c.close.called
+        assert mock_b.close.called
+        assert mock_p.stop.called
+        assert session._playwright is None
+        assert session._browser is None
+        assert session._context is None
+        assert session._page is None
+
+    def test_browser_launch_args_contain_mute_audio(self):
+        from openjarvis.tools.browser import _BrowserSession
+
+        session = _BrowserSession()
+        mock_pw = MagicMock()
+        mock_playwright_mod = MagicMock()
+        mock_playwright_mod.sync_playwright.return_value.start.return_value = mock_pw
+
+        with patch.dict("sys.modules", {"playwright.sync_api": mock_playwright_mod}):
+            session.run(lambda: session._ensure_browser(headless=True))
+            assert mock_pw.chromium.launch.called
+            _, kwargs = mock_pw.chromium.launch.call_args
+            assert "--mute-audio" in kwargs["args"]
+        session.close()
+

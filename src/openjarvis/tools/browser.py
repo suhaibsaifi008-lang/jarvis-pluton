@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
 import logging
 import queue
+import sys
 import threading
 from typing import Any, Callable, List, Optional
 
@@ -13,6 +15,157 @@ from openjarvis.core.types import ToolResult
 from openjarvis.tools._stubs import BaseTool, ToolSpec
 
 logger = logging.getLogger(__name__)
+
+_job_object_initialized = False
+_global_job_handle = None
+
+
+def _enable_windows_job_object() -> None:
+    """Ensure child processes (Node driver, Chromium) terminate if Python terminates."""
+    global _job_object_initialized, _global_job_handle
+    if _job_object_initialized or sys.platform != "win32":
+        return
+    try:
+        import os
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        hJob = kernel32.CreateJobObjectW(None, None)
+        if not hJob:
+            return
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_ulonglong),
+                ("WriteOperationCount", ctypes.c_ulonglong),
+                ("OtherOperationCount", ctypes.c_ulonglong),
+                ("ReadTransferCount", ctypes.c_ulonglong),
+                ("WriteTransferCount", ctypes.c_ulonglong),
+                ("OtherTransferCount", ctypes.c_ulonglong),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryLimit", ctypes.c_size_t),
+                ("PeakJobMemoryLimit", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+        kernel32.SetInformationJobObject(
+            hJob,
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+
+        PROCESS_ALL_ACCESS = 0x1F0FFF
+        hProcess = kernel32.OpenProcess(PROCESS_ALL_ACCESS, False, os.getpid())
+        if hProcess:
+            res = kernel32.AssignProcessToJobObject(hJob, hProcess)
+            if res:
+                _global_job_handle = hJob
+                _job_object_initialized = True
+            kernel32.CloseHandle(hProcess)
+    except Exception as exc:
+        logger.debug("Could not assign Windows Job Object: %s", exc)
+
+
+def _terminate_playwright_child_processes() -> None:
+    """Explicitly terminate any child Playwright driver or Chromium processes."""
+    if sys.platform != "win32":
+        return
+    try:
+        import os
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        TH32CS_SNAPPROCESS = 0x00000002
+
+        class PROCESSENTRY32(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(wintypes.ULONG)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", ctypes.c_char * 260),
+            ]
+
+        hSnap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if hSnap == -1:
+            return
+
+        pe32 = PROCESSENTRY32()
+        pe32.dwSize = ctypes.sizeof(PROCESSENTRY32)
+
+        parent_map = {}
+        exe_map = {}
+
+        if kernel32.Process32First(hSnap, ctypes.byref(pe32)):
+            while True:
+                pid = pe32.th32ProcessID
+                ppid = pe32.th32ParentProcessID
+                exe_name = pe32.szExeFile.decode("utf-8", errors="ignore").lower()
+                parent_map[pid] = ppid
+                exe_map[pid] = exe_name
+                if not kernel32.Process32Next(hSnap, ctypes.byref(pe32)):
+                    break
+
+        kernel32.CloseHandle(hSnap)
+
+        our_pid = os.getpid()
+
+        def get_descendants(p: int) -> list[int]:
+            desc = []
+            for child_pid, parent_pid in parent_map.items():
+                if parent_pid == p:
+                    desc.append(child_pid)
+                    desc.extend(get_descendants(child_pid))
+            return desc
+
+        descendants = get_descendants(our_pid)
+        pids_to_kill = set()
+        for dpid in descendants:
+            exe = exe_map.get(dpid, "")
+            if "chrome" in exe or "node" in exe or "playwright" in exe:
+                pids_to_kill.add(dpid)
+
+        PROCESS_TERMINATE = 0x0001
+        for pid in pids_to_kill:
+            hProc = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+            if hProc:
+                kernel32.TerminateProcess(hProc, 1)
+                kernel32.CloseHandle(hProc)
+    except Exception as exc:
+        logger.debug("Error terminating Playwright child processes: %s", exc)
 
 
 class _BrowserSession:
@@ -95,17 +248,32 @@ class _BrowserSession:
             except Exception:
                 timeout_ms = 30000
 
+        _enable_windows_job_object()
+
         if self._playwright is None:
             self._playwright = sync_playwright().start()
 
         if self._browser is None or not self._browser.is_connected():
+            mute_audio = True
+            try:
+                from openjarvis.core.config import load_config
+
+                cfg = load_config()
+                mute_audio = getattr(cfg.tools.browser, "mute_audio", True)
+            except Exception:
+                mute_audio = True
+
+            launch_args = [
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ]
+            if mute_audio:
+                launch_args.append("--mute-audio")
+
             self._browser = self._playwright.chromium.launch(
                 headless=headless,
-                args=[
-                    "--no-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-blink-features=AutomationControlled",
-                ],
+                args=launch_args,
             )
 
         if self._context is None:
@@ -201,7 +369,7 @@ class _BrowserSession:
         def _do_close():
             if self._context:
                 try:
-                    for p in self._context.pages:
+                    for p in list(self._context.pages):
                         if hasattr(p, "is_closed") and not p.is_closed():
                             p.close()
                     self._context.close()
@@ -219,7 +387,13 @@ class _BrowserSession:
                     logger.debug("Error stopping playwright: %s", e)
             self._playwright = self._browser = self._context = self._page = None
 
-        self.run(_do_close)
+        try:
+            self.run(_do_close)
+        except Exception as exc:
+            logger.debug("Browser session close exception: %s", exc)
+            self._playwright = self._browser = self._context = self._page = None
+        finally:
+            _terminate_playwright_child_processes()
 
     def list_tabs(self) -> List[dict[str, Any]]:
         def _do_list():
@@ -285,6 +459,7 @@ class _BrowserSession:
 
 
 _session = _BrowserSession()
+atexit.register(_session.close)
 
 
 def _perform_click(

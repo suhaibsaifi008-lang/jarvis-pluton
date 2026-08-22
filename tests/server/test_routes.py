@@ -279,6 +279,41 @@ class TestChatCompletions:
         )
         assert resp.status_code == 200
 
+    def test_max_tokens_none_and_zero_no_crash(self, client):
+        # max_tokens omitted
+        resp1 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "explain quantum physics"}],
+            },
+        )
+        assert resp1.status_code == 200
+
+        # max_tokens: 0
+        resp2 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "explain quantum physics"}],
+                "max_tokens": 0,
+            },
+        )
+        assert resp2.status_code == 200
+
+        # max_tokens: None in streaming
+        resp3 = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "explain quantum physics"}],
+                "stream": True,
+            },
+        )
+        assert resp3.status_code == 200
+        assert "data:" in resp3.text
+
+
     def test_with_system_message(self, client):
         resp = client.post(
             "/v1/chat/completions",

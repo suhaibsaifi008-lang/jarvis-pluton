@@ -31,10 +31,13 @@ export interface AgentEvent {
   data: Record<string, unknown>;
 }
 
+export { isEmbedOnlyModel } from './model-capabilities';
+
 // ── localStorage persistence ──────────────────────────────────────────
 
 const CONVERSATIONS_KEY = 'openjarvis-conversations';
 const SETTINGS_KEY = 'openjarvis-settings';
+const SELECTED_MODEL_KEY = 'openjarvis-selected-model';
 const OPTIN_KEY = 'openjarvis-optin';
 const OPTIN_NAME_KEY = 'openjarvis-display-name';
 const OPTIN_EMAIL_KEY = 'openjarvis-email';
@@ -117,7 +120,7 @@ function loadSettings(): Settings {
     defaultAgent: '',
     temperature: 0.7,
     maxTokens: 4096,
-    speechEnabled: false,
+    speechEnabled: true,
   };
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -258,6 +261,10 @@ interface AppState {
   // Model loading
   modelLoading: boolean;
   setModelLoading: (loading: boolean) => void;
+
+  // Voice playback / speaking state
+  isSpeaking: boolean;
+  setIsSpeaking: (speaking: boolean) => void;
 }
 
 export const useAppStore = create<AppState>((set, get) => {
@@ -265,6 +272,12 @@ export const useAppStore = create<AppState>((set, get) => {
   const convList = Object.values(initial.conversations).sort(
     (a, b) => b.updatedAt - a.updatedAt,
   );
+
+  const initialSettings = loadSettings();
+  const savedInitialModel =
+    (typeof localStorage !== 'undefined' && localStorage.getItem(SELECTED_MODEL_KEY)) ||
+    initialSettings.defaultModel ||
+    '';
 
   return {
     conversations: convList,
@@ -277,21 +290,21 @@ export const useAppStore = create<AppState>((set, get) => {
 
     models: [],
     modelsLoading: true,
-    selectedModel: '',
+    selectedModel: savedInitialModel,
     serverInfo: null,
     savings: null,
 
-    settings: loadSettings(),
+    settings: initialSettings,
 
     commandPaletteOpen: false,
     sidebarOpen: true,
     systemPanelOpen: true,
 
-    optInEnabled: localStorage.getItem(OPTIN_KEY) === 'true',
-    optInDisplayName: localStorage.getItem(OPTIN_NAME_KEY) || '',
-    optInEmail: localStorage.getItem(OPTIN_EMAIL_KEY) || '',
-    optInAnonId: localStorage.getItem(OPTIN_ANONID_KEY) || crypto.randomUUID(),
-    optInModalSeen: localStorage.getItem(OPTIN_SEEN_KEY) === 'true',
+    optInEnabled: typeof localStorage !== 'undefined' && localStorage.getItem(OPTIN_KEY) === 'true',
+    optInDisplayName: (typeof localStorage !== 'undefined' && localStorage.getItem(OPTIN_NAME_KEY)) || '',
+    optInEmail: (typeof localStorage !== 'undefined' && localStorage.getItem(OPTIN_EMAIL_KEY)) || '',
+    optInAnonId: (typeof localStorage !== 'undefined' && localStorage.getItem(OPTIN_ANONID_KEY)) || crypto.randomUUID(),
+    optInModalSeen: typeof localStorage !== 'undefined' && localStorage.getItem(OPTIN_SEEN_KEY) === 'true',
     optInModalOpen: false,
 
     // ── Conversations ───────────────────────────────────────────────
@@ -344,12 +357,14 @@ export const useAppStore = create<AppState>((set, get) => {
 
     createConversation: (model?: string) => {
       const store = loadConversations();
+      const currentSelected = get().selectedModel;
+      const chosenModel = model || currentSelected || get().serverInfo?.model || 'auto';
       const conv: Conversation = {
         id: generateId(),
         title: 'New chat',
         createdAt: Date.now(),
         updatedAt: Date.now(),
-        model: model || get().selectedModel || 'default',
+        model: chosenModel,
         messages: [],
       };
       store.conversations[conv.id] = conv;
@@ -370,10 +385,17 @@ export const useAppStore = create<AppState>((set, get) => {
       store.activeId = id;
       saveConversations(store);
       const conv = store.conversations[id];
-      set({
+      const updates: Partial<AppState> = {
         activeId: id,
         messages: conv ? conv.messages : [],
-      });
+      };
+      if (conv?.model && conv.model !== 'default' && !isEmbedOnlyModel(conv.model)) {
+        updates.selectedModel = conv.model;
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(SELECTED_MODEL_KEY, conv.model);
+        }
+      }
+      set(updates);
     },
 
     deleteConversation: (id: string) => {
@@ -483,10 +505,18 @@ export const useAppStore = create<AppState>((set, get) => {
         // embedder and every chat failed with HTTP 400 "does not support
         // chat". Prefer a real chat model for selection / fallback.
         const chatModels = models.filter((m) => !isEmbedOnlyModel(m.id));
+        const saved =
+          typeof localStorage !== 'undefined'
+            ? localStorage.getItem(SELECTED_MODEL_KEY) || ''
+            : '';
         const preferred =
+          (saved && chatModels.some((m) => m.id === saved) && saved) ||
           (state.settings.defaultModel &&
             chatModels.some((m) => m.id === state.settings.defaultModel) &&
             state.settings.defaultModel) ||
+          (state.serverInfo?.model &&
+            chatModels.some((m) => m.id === state.serverInfo?.model) &&
+            state.serverInfo.model) ||
           chatModels[0]?.id ||
           models.find((m) => !isEmbedOnlyModel(m.id))?.id ||
           '';
@@ -495,11 +525,15 @@ export const useAppStore = create<AppState>((set, get) => {
           !!state.selectedModel && isEmbedOnlyModel(state.selectedModel);
         const currentMissing =
           !!state.selectedModel &&
+          models.length > 0 &&
           !models.some((m) => m.id === state.selectedModel);
 
         if (!state.selectedModel || currentIsBad || currentMissing) {
-          // Prefer a real chat model. If none exist, clear a bad/missing
-          // selection rather than keeping an embed-only id that 400s on chat.
+          if (preferred && typeof localStorage !== 'undefined') {
+            localStorage.setItem(SELECTED_MODEL_KEY, preferred);
+          } else if (typeof localStorage !== 'undefined' && !preferred) {
+            localStorage.removeItem(SELECTED_MODEL_KEY);
+          }
           return {
             models,
             selectedModel: preferred,
@@ -508,8 +542,31 @@ export const useAppStore = create<AppState>((set, get) => {
         return { models };
       }),
     setModelsLoading: (loading: boolean) => set({ modelsLoading: loading }),
-    setSelectedModel: (model: string) => set({ selectedModel: model }),
-    setServerInfo: (info: ServerInfo | null) => set({ serverInfo: info }),
+    setSelectedModel: (model: string) => {
+      if (typeof localStorage !== 'undefined') {
+        if (model) {
+          localStorage.setItem(SELECTED_MODEL_KEY, model);
+        } else {
+          localStorage.removeItem(SELECTED_MODEL_KEY);
+        }
+      }
+      set({ selectedModel: model });
+    },
+    setServerInfo: (info: ServerInfo | null) =>
+      set((state) => {
+        const next: Partial<AppState> = { serverInfo: info };
+        if (
+          info?.model &&
+          !isEmbedOnlyModel(info.model) &&
+          (!state.selectedModel || state.selectedModel === '')
+        ) {
+          next.selectedModel = info.model;
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(SELECTED_MODEL_KEY, info.model);
+          }
+        }
+        return next;
+      }),
     setSavings: (data: SavingsData | null) => set({ savings: data }),
     incrementSavings: (usage: TokenUsage) => {
       const cur = get().savings;
@@ -577,6 +634,10 @@ export const useAppStore = create<AppState>((set, get) => {
     // ── Model loading ───────────────────────────────────────────────
     modelLoading: false,
     setModelLoading: (loading) => set({ modelLoading: loading }),
+
+    // ── Voice playback / speaking ────────────────────────────────────
+    isSpeaking: false,
+    setIsSpeaking: (speaking) => set({ isSpeaking: speaking }),
 
     // ── Opt-in sharing ──────────────────────────────────────────────
 

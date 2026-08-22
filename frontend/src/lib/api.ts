@@ -378,6 +378,45 @@ export async function fetchSpeechHealth(): Promise<SpeechHealth> {
   return res.json();
 }
 
+export interface TTSHealth {
+  available: boolean;
+  backend?: string;
+  reason?: string;
+}
+
+export async function synthesizeSpeech(
+  text: string,
+  voiceId = '',
+  speed = 1.0,
+  format = 'mp3',
+): Promise<Blob> {
+  const res = await apiFetch(`/v1/speech/synthesize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      text,
+      voice_id: voiceId,
+      speed,
+      output_format: format,
+    }),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === 'string' ? body.detail : '';
+    } catch {}
+    throw new Error(detail || `TTS synthesis failed: ${res.status}`);
+  }
+  return res.blob();
+}
+
+export async function fetchTTSHealth(): Promise<TTSHealth> {
+  const res = await apiFetch(`/v1/speech/tts/health`);
+  if (!res.ok) return { available: false };
+  return res.json();
+}
+
 // ---------------------------------------------------------------------------
 // Agent Manager
 // ---------------------------------------------------------------------------
